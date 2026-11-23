@@ -103,18 +103,99 @@ export const registerTenant = asyncHandler(async (req, res) => {
     const emailTo = franchiseAdminEmail || schoolEmail;
     if (emailTo) {
         try {
+            const franchisePortalUrl = process.env.FRANCHISE_PORTAL_BASE_URL
+                ? `${process.env.FRANCHISE_PORTAL_BASE_URL.replace('{subdomain}', cleanSubdomain)}`
+                : `http://${cleanSubdomain}.localhost:5173`;
+
             await sendMail({
                 to: emailTo,
-                subject: `Franchise Portal — Login Credentials for ${schoolName}`,
+                subject: `🎉 Welcome to RackRx — Your Franchise ${schoolName} is Live!`,
                 html: `
-                  <h2>Welcome to the Franchise Portal!</h2>
-                  <p>Your franchise <strong>${schoolName}</strong> has been registered.</p>
-                  <h3>Super Admin Credentials</h3>
-                  <p>User ID: <strong>${superAdminUserId}</strong><br/>Password: <strong>${superAdminPassword}</strong></p>
-                  <h3>Admin Credentials</h3>
-                  <p>User ID: <strong>${adminUserId}</strong><br/>Password: <strong>${adminPassword}</strong></p>
-                  <p>Login at: your franchise portal URL with subdomain <strong>${cleanSubdomain}</strong></p>
-                `,
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#f5f5f5;font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;padding:40px 16px}
+.wrapper{max-width:560px;margin:auto;background:#fff;border:1px solid #e0e0e0;border-radius:4px}
+.header{background:#0E5F57;padding:28px 36px}
+.logo{font-size:22px;color:#fff;font-weight:800;letter-spacing:.5px}
+.header-sub{font-size:13px;color:rgba(255,255,255,.75);margin-top:4px}
+.content{padding:36px}
+.title{font-size:20px;font-weight:700;color:#1a1a1a;margin-bottom:8px}
+.subtitle{font-size:14px;color:#555;margin-bottom:28px;line-height:1.6}
+.section-label{font-size:11px;font-weight:700;color:#888;text-transform:uppercase;letter-spacing:1.5px;margin-bottom:10px;margin-top:24px}
+.section-label:first-of-type{margin-top:0}
+.info-block{border:1px solid #e0e0e0;border-radius:4px;overflow:hidden;margin-bottom:4px}
+.info-row{display:flex;align-items:center;padding:10px 16px;border-bottom:1px solid #f0f0f0}
+.info-row:last-child{border-bottom:none}
+.lbl{width:140px;font-size:13px;color:#888;flex-shrink:0}
+.val{font-size:13px;color:#1a1a1a;font-weight:600}
+.val a{color:#0E5F57;text-decoration:none}
+.cred-block{background:#eff8f4;border:1px solid #a7dfc5;border-radius:4px;padding:20px 24px;margin:20px 0}
+.cred-title{font-size:14px;font-weight:700;color:#0E5F57;margin-bottom:14px;display:flex;align-items:center;gap:8px}
+.cred-row{display:flex;margin-bottom:10px;align-items:center}
+.cred-lbl{width:130px;font-size:13px;color:#0E5F57;flex-shrink:0}
+.cred-val{font-size:14px;font-weight:700;color:#06372f;font-family:'Courier New',monospace;background:#d4f0e2;padding:3px 10px;border-radius:3px}
+.btn{display:inline-block;padding:12px 28px;border-radius:4px;font-size:14px;font-weight:700;text-decoration:none;background:#0E5F57;color:#fff;margin-top:20px}
+.note{margin-top:24px;border-top:1px solid #eee;padding-top:20px;font-size:13px;color:#666;line-height:1.7}
+.footer{border-top:1px solid #e0e0e0;padding:20px 36px}
+.footer p{font-size:12px;color:#aaa;line-height:1.7}
+.footer a{color:#0E5F57;text-decoration:none}
+</style>
+</head>
+<body>
+<div class="wrapper">
+  <div class="header">
+    <div class="logo">RackRx</div>
+    <div class="header-sub">Pharmacy Franchise Software</div>
+  </div>
+  <div class="content">
+    <div class="title">Your franchise is ready, ${franchiseAdminName || 'there'}! 🎉</div>
+    <div class="subtitle">
+      <strong>${schoolName}</strong> has been successfully registered on RackRx.
+      Your portal is live and ready to use. Below are your login credentials —
+      please save them securely.
+    </div>
+
+    <div class="section-label">Franchise Details</div>
+    <div class="info-block">
+      <div class="info-row"><span class="lbl">Franchise Name</span><span class="val">${schoolName}</span></div>
+      <div class="info-row"><span class="lbl">Portal URL</span><span class="val"><a href="${franchisePortalUrl}">${franchisePortalUrl}</a></span></div>
+      <div class="info-row"><span class="lbl">Subdomain</span><span class="val">${cleanSubdomain}</span></div>
+      ${city ? `<div class="info-row"><span class="lbl">City / State</span><span class="val">${city}${state ? ', ' + state : ''}</span></div>` : ''}
+    </div>
+
+    <div class="cred-block">
+      <div class="cred-title">🔐 Super Admin Login</div>
+      <div class="cred-row"><span class="cred-lbl">User ID</span><span class="cred-val">${superAdminUserId}</span></div>
+      <div class="cred-row"><span class="cred-lbl">Password</span><span class="cred-val">${superAdminPassword}</span></div>
+    </div>
+
+    <div class="cred-block" style="background:#eff5ff;border-color:#a9c4f5">
+      <div class="cred-title" style="color:#1e40af">👤 Admin Login</div>
+      <div class="cred-row"><span class="cred-lbl" style="color:#1e40af">User ID</span><span class="cred-val" style="background:#dbeafe;color:#1e3a8a">${adminUserId}</span></div>
+      <div class="cred-row"><span class="cred-lbl" style="color:#1e40af">Password</span><span class="cred-val" style="background:#dbeafe;color:#1e3a8a">${adminPassword}</span></div>
+    </div>
+
+    <a href="${franchisePortalUrl}" class="btn">Open My Franchise Portal →</a>
+
+    <div class="note">
+      <strong>Important:</strong> Please change your password after your first login.
+      The Super Admin account has full control — keep it secure.<br/><br/>
+      Need help getting started? Reply to this email or visit our support portal.
+    </div>
+  </div>
+  <div class="footer">
+    <p>
+      © 2026 RackRx. Pharmacy franchise management software.<br/>
+      <a href="https://rackrx.com">rackrx.com</a>
+    </p>
+  </div>
+</div>
+</body>
+</html>`,
             });
         } catch (emailErr) {
             console.warn('[registerTenant] Email send failed:', emailErr.message);

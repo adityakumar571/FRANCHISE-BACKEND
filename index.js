@@ -46,7 +46,8 @@ import contactRoutes             from "./routes/contactRoutes.js";
 import siteSettingsRoutes        from "./routes/siteSettingsRoutes.js";
 import uploadRoutes              from "./routes/uploadRoutes.js";
 import supplierRoutes            from "./routes/SupplierRoutes.js";
-import superAdminDashboardRoutes from "./routes/superAdminDashboard.routes.js";
+import onboardingRoutes          from "./routes/onboardingRoutes.js";
+import { franchiseLogin }        from "./controllers/tenant.controller.js";
 
 /* ── Tenant Middleware ── */
 import { tenantMiddleware }  from "./middleware/tenant.middleware.js";
@@ -60,7 +61,7 @@ import roleRoutes               from "./routes/tenant/roleRoutes.js";
 import tenantSubscriptionRoutes from "./routes/tenantSelfSubscriptionRoutes.js";
 
 /* ── Franchise Login controller ── */
-import { franchiseLogin } from "./controllers/tenant.controller.js";
+import superAdminDashboardRoutes from "./routes/superAdminDashboard.routes.js";
 
 /* ─────────────────────────────────────────── */
 const app = express();
@@ -158,6 +159,7 @@ app.use("/api/saas",                saasRoutes);
 app.use("/api/monthly-billing",     monthlyBillingRoutes);
 app.use("/api/faq",                 faqRoutes);
 app.use("/api/contact",             contactRoutes);
+app.use("/api/onboarding",          onboardingRoutes);   // ← lead capture from website
 app.use("/api/site-settings",       siteSettingsRoutes);
 app.use("/api/subscription",        subscriptionRoutes);
 app.use("/api/free-trial-packages", freeTrialPackageRoutes);
