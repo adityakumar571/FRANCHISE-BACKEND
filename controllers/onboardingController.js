@@ -167,7 +167,7 @@ body{background:#f5f5f5;font-family:Arial,sans-serif;color:#1a1a1a;padding:40px 
     }).catch((err) => console.warn('Credentials email failed:', err.message));
   }
 
-  // ── Also notify sales team ──
+  // ── Also notify sales team + save as lead ──
   sendLeadNotification({
     contactName:    franchiseAdminName || schoolName,
     email:          emailTo || 'not provided',
@@ -177,6 +177,25 @@ body{background:#f5f5f5;font-family:Arial,sans-serif;color:#1a1a1a;padding:40px 
     source:         source || 'website-registration',
     registrationId: tenant._id.toString(),
   }).catch(() => {});
+
+  // ── Save as Registration/Lead for FRANCHISE-TENANT-ADMIN leads panel ──
+  try {
+    await Registration.create({
+      contactName:  franchiseAdminName || schoolName,
+      mobileNo:     schoolContact,
+      whatsappNo:   franchiseAdminPhone || schoolContact,
+      schoolEmail:  emailTo || '',
+      city:         city || '',
+      state:        state || '',
+      subdomain:    cleanSubdomain,
+      schoolName:   schoolName,
+      plan:         plan || 'Growth',
+      source:       source || 'website',
+      status:       'COMPLETED',   // already created → COMPLETED
+    });
+  } catch (leadErr) {
+    console.warn('Lead save skipped:', leadErr.message);
+  }
 
   return res.status(201).json(new apiResponse(201, {
     tenantId:        tenant._id,

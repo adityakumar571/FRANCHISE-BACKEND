@@ -242,7 +242,8 @@ app.get("/api/subscription-status", async (req, res) => {
 app.use("/api/auth",            tenantAuthRoutes);
 app.use("/api/users",           userManagementRoutes);
 app.use("/api/roles",           roleRoutes);
-app.post("/api/franchise/login", franchiseLogin);
+// franchise/login needs tenant + db middleware to resolve subdomain → DB
+app.post("/api/franchise/login", tenantMiddleware, dbMiddleware, franchiseLogin);
 
 /* ================= FRANCHISE MODULE ROUTES ================= */
 import franchiseDashboardRoutes from "./routes/tenant/franchise/dashboardRoutes.js";
