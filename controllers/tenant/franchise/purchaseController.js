@@ -1,4 +1,5 @@
 /* eslint-disable */
+import mongoose from 'mongoose';
 import { asyncHandler } from '../../../utils/asyncHandler.js';
 import { apiResponse } from '../../../utils/apiResponse.js';
 import { getPurchaseInvoiceModel } from '../../../models/tenant/franchise/PurchaseInvoice.model.js';
@@ -15,102 +16,297 @@ import Supplier from '../../../models/Supplier.model.js'; // ← GLOBAL Supplier
 
 
 // ────────────────────────────────────────────────────────────────────────────
-// GET /api/franchise/purchase/dashboard?date=
-// Purchase dashboard KPIs, chart, payment breakdown
+// HELPER: Build date range based on view type
+// view: 'today' | 'week' | 'month' | 'day_wise'
+// date: specific date string (YYYY-MM-DD), defaults to today
+// ────────────────────────────────────────────────────────────────────────────
+const buildDateRange = (view = 'today', dateParam = null) => {
+  const baseDate = dateParam ? new Date(dateParam) : new Date();
+
+  if (view === 'week' || view === 'this_week') {
+    // Monday to Sunday of current week containing baseDate
+    const day = baseDate.getDay(); // 0=Sun
+    const diffToMon = day === 0 ? -6 : 1 - day;
+    const start = new Date(baseDate);
+    start.setDate(baseDate.getDate() + diffToMon);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(start);
+    end.setDate(start.getDate() + 6);
+    end.setHours(23, 59, 59, 999);
+    return { start, end, view: 'week' };
+  }
+
+  if (view === 'month' || view === 'this_month') {
+    const start = new Date(baseDate.getFullYear(), baseDate.getMonth(), 1, 0, 0, 0, 0);
+    const end   = new Date(baseDate.getFullYear(), baseDate.getMonth() + 1, 0, 23, 59, 59, 999);
+    return { start, end, view: 'month' };
+  }
+
+  // Default: today / day_wise
+  const start = new Date(baseDate); start.setHours(0, 0, 0, 0);
+  const end   = new Date(baseDate); end.setHours(23, 59, 59, 999);
+  return { start, end, view: 'today' };
+};
+
+// ────────────────────────────────────────────────────────────────────────────
+// HELPER: Build chart data points
+//   today   → 8 points × 3-hour slots  (00:00 … 21:00)
+//   week    → 7 points × day            (Mon … Sun)
+//   month   → days of month             (1 … 31)
+// ────────────────────────────────────────────────────────────────────────────
+const buildChartData = async (PurchaseInvoice, start, end, view) => {
+  if (view === 'week') {
+    const points = [];
+    for (let d = 0; d < 7; d++) {
+      const dStart = new Date(start); dStart.setDate(start.getDate() + d); dStart.setHours(0, 0, 0, 0);
+      const dEnd   = new Date(dStart); dEnd.setHours(23, 59, 59, 999);
+      const agg = await PurchaseInvoice.aggregate([
+        { $match: { billDate: { $gte: dStart, $lte: dEnd }, status: { $ne: 'Cancelled' } } },
+        { $group: { _id: null, total: { $sum: '$totalAmt' } } },
+      ]);
+      points.push({
+        t: dStart.toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short' }),
+        v: agg[0]?.total || 0,
+      });
+    }
+    return points;
+  }
+
+  if (view === 'month') {
+    const daysInMonth = new Date(start.getFullYear(), start.getMonth() + 1, 0).getDate();
+    const points = [];
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dStart = new Date(start.getFullYear(), start.getMonth(), d, 0, 0, 0, 0);
+      const dEnd   = new Date(start.getFullYear(), start.getMonth(), d, 23, 59, 59, 999);
+      const agg = await PurchaseInvoice.aggregate([
+        { $match: { billDate: { $gte: dStart, $lte: dEnd }, status: { $ne: 'Cancelled' } } },
+        { $group: { _id: null, total: { $sum: '$totalAmt' } } },
+      ]);
+      points.push({ t: `${d}`, v: agg[0]?.total || 0 });
+    }
+    return points;
+  }
+
+  // Default: hourly slots (3-hour buckets for a single day)
+  const points = [];
+  for (let h = 0; h < 24; h += 3) {
+    const hStart = new Date(start); hStart.setHours(h, 0, 0, 0);
+    const hEnd   = new Date(start); hEnd.setHours(h + 2, 59, 59, 999);
+    const agg = await PurchaseInvoice.aggregate([
+      { $match: { billDate: { $gte: hStart, $lte: hEnd }, status: { $ne: 'Cancelled' } } },
+      { $group: { _id: null, total: { $sum: '$totalAmt' } } },
+    ]);
+    points.push({ t: `${String(h).padStart(2, '0')}:00`, v: agg[0]?.total || 0 });
+  }
+  return points;
+};
+
+// ────────────────────────────────────────────────────────────────────────────
+// GET /api/franchise/purchase/dashboard
+//   ?date=YYYY-MM-DD   (default: today)
+//   &view=today|week|month   (default: today)
+//   &search=           invoice / supplier search
+//   &supplier=         supplier name filter
+//   &payment_mode=     Cash | UPI | Credit | Bank Transfer
+//   &status=           Paid | Due | Partial
+//   &page=1  &limit=20
 // ────────────────────────────────────────────────────────────────────────────
 export const getPurchaseDashboard = asyncHandler(async (req, res) => {
   const PurchaseInvoice = getPurchaseInvoiceModel(req.db);
 
-  const dateParam = req.query.date;
-  let start, end;
-  if (dateParam) {
-    start = new Date(dateParam); start.setHours(0, 0, 0, 0);
-    end = new Date(dateParam); end.setHours(23, 59, 59, 999);
-  } else {
-    start = new Date(); start.setHours(0, 0, 0, 0);
-    end = new Date(); end.setHours(23, 59, 59, 999);
-  }
+  const {
+    date: dateParam,
+    view = 'today',
+    search = '',
+    supplier = '',
+    payment_mode = '',
+    status: statusFilter = '',
+    page = 1,
+    limit = 20,
+  } = req.query;
 
-  const [kpiAgg, paymentAgg, invoices, topItems] = await Promise.all([
+  // ── 1. Date range ──
+  const { start, end, view: resolvedView } = buildDateRange(view, dateParam);
+
+  // ── 2. KPIs for selected range ──
+  const [kpiAgg, paymentAgg, topItems] = await Promise.all([
     PurchaseInvoice.aggregate([
       { $match: { billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } } },
-      { $group: { _id: null, totalPurchase: { $sum: '$totalAmt' }, totalDiscount: { $sum: '$discountAmt' }, totalTax: { $sum: '$gstAmt' }, totalPaid: { $sum: '$paidAmt' }, count: { $sum: 1 }, items: { $sum: { $size: '$items' } } } },
+      {
+        $group: {
+          _id: null,
+          totalPurchase: { $sum: '$totalAmt' },
+          totalDiscount: { $sum: '$discountAmt' },
+          totalTax:      { $sum: '$gstAmt' },
+          totalPaid:     { $sum: '$paidAmt' },
+          count:         { $sum: 1 },
+          itemCount:     { $sum: { $size: '$items' } },
+        },
+      },
     ]),
     PurchaseInvoice.aggregate([
       { $match: { billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } } },
-      { $group: { _id: '$paymentMode', total: { $sum: '$totalAmt' } } },
+      { $group: { _id: '$paymentMode', total: { $sum: '$totalAmt' }, count: { $sum: 1 } } },
     ]),
-    PurchaseInvoice.find({ billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } })
-      .sort({ billDate: -1 }).limit(20).lean(),
     PurchaseInvoice.aggregate([
-      { $match: { billDate: { $gte: start, $lte: end } } },
+      { $match: { billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } } },
       { $unwind: '$items' },
-      { $group: { _id: '$items.medicineId', name: { $first: '$items.medicineName' }, qty: { $sum: '$items.qty' }, amount: { $sum: '$items.amount' } } },
-      { $sort: { qty: -1 } }, { $limit: 5 },
+      {
+        $group: {
+          _id:    '$items.medicineId',
+          name:   { $first: '$items.medicineName' },
+          qty:    { $sum: '$items.qty' },
+          amount: { $sum: '$items.amount' },
+        },
+      },
+      { $sort: { qty: -1 } },
+      { $limit: 10 },
     ]),
   ]);
 
-  const kpi = kpiAgg[0] || { totalPurchase: 0, totalDiscount: 0, totalTax: 0, totalPaid: 0, count: 0, items: 0 };
+  const kpi        = kpiAgg[0] || { totalPurchase: 0, totalDiscount: 0, totalTax: 0, totalPaid: 0, count: 0, itemCount: 0 };
   const netPurchase = kpi.totalPurchase - kpi.totalDiscount + kpi.totalTax;
+  const dueAmt      = netPurchase - kpi.totalPaid;
 
-  const paymentMap = {};
-  paymentAgg.forEach(p => { paymentMap[p._id] = p.total; });
-  const totalForPie = Object.values(paymentMap).reduce((s, v) => s + v, 0) || 1;
-  const paymentPie = Object.entries(paymentMap).map(([name, value]) => ({
-    name,
-    value,
-    pct: `${((value / totalForPie) * 100).toFixed(2)}%`,
-    color: { Cash: '#16a34a', UPI: '#7c3aed', Credit: '#d97706', 'Bank Transfer': '#0891b2' }[name] || '#6b7280',
+  // ── 3. Payment pie ──
+  const paymentColorMap = { Cash: '#16a34a', UPI: '#7c3aed', Credit: '#d97706', 'Bank Transfer': '#0891b2', Cheque: '#0ea5e9' };
+  const totalForPie     = paymentAgg.reduce((s, p) => s + p.total, 0) || 1;
+  const paymentPie      = paymentAgg.map(p => ({
+    name:  p._id || 'Other',
+    value: p.total,
+    count: p.count,
+    pct:   +((p.total / totalForPie) * 100).toFixed(1),
+    color: paymentColorMap[p._id] || '#6b7280',
   }));
 
-  // Hourly chart - last 9 hours
-  const hourlyData = [];
-  for (let h = 0; h < 24; h += 3) {
-    const hStart = new Date(start); hStart.setHours(h, 0, 0, 0);
-    const hEnd = new Date(start); hEnd.setHours(h + 2, 59, 59, 999);
-    const hAgg = await PurchaseInvoice.aggregate([
-      { $match: { billDate: { $gte: hStart, $lte: hEnd } } },
-      { $group: { _id: null, total: { $sum: '$totalAmt' } } },
+  // ── 4. Chart data (depends on view) ──
+  const chartData = await buildChartData(PurchaseInvoice, start, end, resolvedView);
+
+  // ── 5. Supplier summary for selected range ──
+  const supplierAgg = await PurchaseInvoice.aggregate([
+    { $match: { billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } } },
+    {
+      $group: {
+        _id:           '$supplierName',
+        totalPurchase: { $sum: '$totalAmt' },
+        invoiceCount:  { $sum: 1 },
+        firstBill:     { $min: '$billDate' },
+      },
+    },
+  ]);
+
+  // "New supplier" = appeared in selected range but NOT before it
+  let newSupplierCount = 0;
+  if (supplierAgg.length > 0) {
+    const supplierNames = supplierAgg.map(s => s._id).filter(Boolean);
+    const prevCount = await PurchaseInvoice.aggregate([
+      { $match: { billDate: { $lt: start }, supplierName: { $in: supplierNames }, status: { $ne: 'Cancelled' } } },
+      { $group: { _id: '$supplierName' } },
+      { $count: 'existing' },
     ]);
-    hourlyData.push({ t: `${String(h).padStart(2, '0')}:00`, v: hAgg[0]?.total || 0 });
+    const existingCount = prevCount[0]?.existing || 0;
+    newSupplierCount    = Math.max(0, supplierNames.length - existingCount);
   }
 
-  const formattedInvoices = invoices.map(inv => ({
-    _id: inv._id,
-    no: inv.billNo,
-    date: new Date(inv.billDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
-    supplier: inv.supplierName,
-    mode: inv.paymentMode,
-    items: inv.items?.length || 0,
-    gross: inv.subtotal,
-    disc: inv.discountAmt,
-    tax: inv.gstAmt,
-    net: inv.totalAmt,
-    status: inv.status,
+  const supplierSummary = {
+    totalSuppliers: supplierAgg.length,
+    newSuppliers:   newSupplierCount,
+    totalPurchase:  kpi.totalPurchase,
+    totalDiscount:  kpi.totalDiscount,
+    totalTax:       kpi.totalTax,
+    netPurchase,
+  };
+
+  // ── 6. Invoice list with filters & pagination ──
+  const invoiceFilter = { billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } };
+  if (search)       invoiceFilter.$or = [{ billNo: new RegExp(search, 'i') }, { supplierName: new RegExp(search, 'i') }];
+  if (supplier)     invoiceFilter.supplierName  = new RegExp(supplier, 'i');
+  if (payment_mode) invoiceFilter.paymentMode   = payment_mode;
+  if (statusFilter) invoiceFilter.status        = statusFilter;
+
+  const skip = (Number(page) - 1) * Number(limit);
+  const [invoices, invoiceTotal] = await Promise.all([
+    PurchaseInvoice.find(invoiceFilter).sort({ billDate: -1 }).skip(skip).limit(Number(limit)).lean(),
+    PurchaseInvoice.countDocuments(invoiceFilter),
+  ]);
+
+  const formattedInvoices = invoices.map((inv, idx) => ({
+    _id:      inv._id,
+    sno:      skip + idx + 1,
+    no:       inv.billNo,
+    date:     new Date(inv.billDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
+    supplier: inv.supplierName || '—',
+    mode:     inv.paymentMode,
+    items:    inv.items?.length || 0,
+    gross:    inv.subtotal    || 0,
+    disc:     inv.discountAmt || 0,
+    tax:      inv.gstAmt      || 0,
+    net:      inv.totalAmt    || 0,
+    paid:     inv.paidAmt     || 0,
+    due:      (inv.totalAmt || 0) - (inv.paidAmt || 0),
+    status:   inv.status,
   }));
 
+  // ── 7. Supplier list for dropdown filter ──
+  const supplierList = supplierAgg
+    .sort((a, b) => b.totalPurchase - a.totalPurchase)
+    .map(s => ({ name: s._id, totalPurchase: s.totalPurchase, invoiceCount: s.invoiceCount }));
+
   return res.status(200).json(new apiResponse(200, {
+    // Date range info (for UI header)
+    range: {
+      start:        start.toISOString().split('T')[0],
+      end:          end.toISOString().split('T')[0],
+      view:         resolvedView,
+      displayLabel: resolvedView === 'today'
+        ? start.toLocaleDateString('en-IN', { weekday: 'long', day: '2-digit', month: 'short', year: 'numeric' })
+        : resolvedView === 'week'
+          ? `${start.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })} – ${end.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`
+          : start.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }),
+    },
+
+    // KPI cards
     kpi: {
-      totalPurchase: kpi.totalPurchase,
-      totalItems: kpi.items,
-      totalDiscount: kpi.totalDiscount,
-      totalTax: kpi.totalTax,
+      totalPurchase:  kpi.totalPurchase,
+      totalItems:     kpi.itemCount,
+      totalDiscount:  kpi.totalDiscount,
+      discountPct:    kpi.totalPurchase > 0 ? +((kpi.totalDiscount / kpi.totalPurchase) * 100).toFixed(2) : 0,
+      totalTax:       kpi.totalTax,
+      taxPct:         kpi.totalPurchase > 0 ? +((kpi.totalTax / kpi.totalPurchase) * 100).toFixed(2) : 0,
       netPurchase,
-      totalPaid: kpi.totalPaid,
-      invoiceCount: kpi.count,
+      totalPaid:      kpi.totalPaid,
+      dueAmt:         Math.max(0, dueAmt),
+      invoiceCount:   kpi.count,
     },
+
+    // Purchase Overview chart
+    chartData,
+
+    // Payment mode donut
     paymentPie,
-    hourlyData,
+
+    // Supplier Summary (right panel)
+    supplierSummary,
+
+    // Top purchased items (right panel)
+    topItems: topItems.map((t, i) => ({
+      rank:   i + 1,
+      name:   t.name || 'Unknown',
+      qty:    t.qty,
+      amount: t.amount,
+    })),
+
+    // Invoice list table
     invoices: formattedInvoices,
-    topItems: topItems.map((t, i) => ({ rank: i + 1, name: t.name, qty: t.qty, amount: t.amount })),
-    supplierSummary: {
-      totalSuppliers: new Set(invoices.map(i => i.supplierName)).size,
-      newSuppliers: 0,
-      totalPurchase: kpi.totalPurchase,
-      totalDiscount: kpi.totalDiscount,
-      totalTax: kpi.totalTax,
-      netPurchase,
+    pagination: {
+      total:       invoiceTotal,
+      totalPages:  Math.ceil(invoiceTotal / Number(limit)),
+      currentPage: Number(page),
+      limit:       Number(limit),
     },
+
+    // For filter dropdowns
+    supplierList,
   }, 'Purchase dashboard fetched'));
 });
 
@@ -1059,6 +1255,72 @@ export const createGRN = asyncHandler(async (req, res) => {
   }
 
   console.log(`✅ GRN ${grnNo} created successfully with ${items.length} medicines`);
+
+  // ────────────────────────────────────────────────────────────────────────────
+  // AUTO-CREATE PurchaseInvoice from GRN
+  // Dashboard + reports read PurchaseInvoice — this keeps them in sync.
+  // ────────────────────────────────────────────────────────────────────────────
+  try {
+    const PurchaseInvoice = getPurchaseInvoiceModel(req.db);
+
+    // Build invoice items from GRN items
+    const invoiceItems = items.map(item => ({
+      medicineId:   item.medicineId || new mongoose.Types.ObjectId(),
+      medicineName: item.medicineName || '',
+      batchNo:      item.batchNo || '',
+      expiryDate:   item.expiryDate ? new Date(item.expiryDate) : null,
+      qty:          Number(item.grnReceivedQty || item.qty || 0),
+      freeQty:      Number(item.freeQty || 0),
+      ptr:          Number(item.ptr || 0),
+      mrp:          Number(item.mrp || 0),
+      discountPct:  Number(item.discountPct || 0),
+      gstPct:       Number(item.gstPct || 0),
+      amount:       +(Number(item.grnReceivedQty || item.qty || 0) * Number(item.ptr || 0)).toFixed(2),
+      rackLabel:    item.rackLabel || '',
+    }));
+
+    const subtotal    = +invoiceItems.reduce((s, i) => s + i.amount, 0).toFixed(2);
+    // If invoice-level discount/gst not provided, derive from items
+    const discountAmt = +(subtotal * (invoiceItems.reduce((s, i) => s + i.discountPct, 0) / invoiceItems.length / 100)).toFixed(2);
+    const gstAmt      = +(invoiceItems.reduce((s, i) => s + (i.amount * i.gstPct / 100), 0)).toFixed(2);
+    const totalAmt    = +(subtotal - discountAmt + gstAmt).toFixed(2);
+
+    // Determine payment status
+    const paymentMode = items[0]?.paymentMode || 'Credit';
+    const paidAmt     = paymentMode === 'Cash' ? totalAmt : 0;
+    const status      = paymentMode === 'Cash' ? 'Paid' : 'Due';
+
+    // billNo = same as GRN invoice number, or auto-generate
+    const billCount = await PurchaseInvoice.countDocuments();
+    const billNo    = invoiceNo?.trim() || `PI-${String(billCount + 1).padStart(5, '0')}`;
+
+    // Avoid duplicate if invoice already exists for same billNo
+    const existing = await PurchaseInvoice.findOne({ billNo }).lean();
+    if (!existing) {
+      await PurchaseInvoice.create({
+        billNo,
+        billDate:     invoiceDate ? new Date(invoiceDate) : new Date(),
+        supplierId:   supplierId || new mongoose.Types.ObjectId(),
+        supplierName: supplier,
+        poRef:        poRef || '',
+        items:        invoiceItems,
+        subtotal,
+        discountAmt,
+        gstAmt,
+        totalAmt,
+        paymentMode,
+        paidAmt,
+        dueAmt: +(totalAmt - paidAmt).toFixed(2),
+        status,
+      });
+      console.log(`✅ PurchaseInvoice auto-created: ${billNo} (₹${totalAmt})`);
+    } else {
+      console.log(`⚠️ PurchaseInvoice ${billNo} already exists — skipped`);
+    }
+  } catch (invoiceErr) {
+    // Non-fatal — GRN is already saved, don't fail the whole request
+    console.error('⚠️ PurchaseInvoice auto-create failed (non-fatal):', invoiceErr.message);
+  }
 
   return res.status(201).json(new apiResponse(201, {
     _id: grn._id,
