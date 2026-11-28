@@ -489,11 +489,11 @@ export const getOrderTracking = asyncHandler(async (req, res) => {
       _id: o._id,
       id: o.poNo,
       supplier: o.supplier,
-      date: new Date(o.createdAt).toLocaleDateString("en-IN", {
+      date: o.createdAt ? new Date(o.createdAt).toLocaleDateString("en-IN", {
         day: "2-digit",
         month: "short",
         year: "numeric",
-      }),
+      }) : 'N/A',
       items: o.items?.length || 0,
       total: o.totalMRP || o.totalAmount,
       discount: o.discountAmt || 0,
@@ -506,8 +506,8 @@ export const getOrderTracking = asyncHandler(async (req, res) => {
         date:
           i <= stepIdx
             ? new Date(
-                o.createdAt.getTime?.() || Date.now() + i * 3600000,
-              ).toLocaleDateString()
+                (o.createdAt?.getTime?.() || Date.now()) + i * 3600000,
+              ).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
             : `Expected ${new Date(Date.now() + (stepIdx - i + 1) * 86400000).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}`,
       })),
     };
