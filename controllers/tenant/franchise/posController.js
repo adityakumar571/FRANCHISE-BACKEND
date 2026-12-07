@@ -19,6 +19,7 @@ import { getHoldBillModel } from '../../../models/tenant/franchise/HoldBill.mode
 import { getDayClosingModel } from '../../../models/tenant/franchise/DayClosing.model.js';
 import { getFranchiseSettingsModel } from '../../../models/tenant/franchise/FranchiseSettings.model.js';
 import Tenant from '../../../models/tenant.model.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 // ────────────────────────────────────────────────────────────────────────────
 // GET /api/franchise/pos/medicines/search?q=&category=&company=&page=
@@ -31,10 +32,10 @@ export const searchMedicines = asyncHandler(async (req, res) => {
 
   const filter = { isActive: true };
   if (q) filter.$or = [
-    { name: new RegExp(q, 'i') },
-    { salt: new RegExp(q, 'i') },
-    { genericName: new RegExp(q, 'i') },
-    { barcode: new RegExp(q, 'i') },
+    { name: new RegExp(escapeRegex(q), 'i') },
+    { salt: new RegExp(escapeRegex(q), 'i') },
+    { genericName: new RegExp(escapeRegex(q), 'i') },
+    { barcode: new RegExp(escapeRegex(q), 'i') },
   ];
   if (category) filter.category = new RegExp(category, 'i');
   if (company)  filter.company  = new RegExp(company, 'i');
@@ -181,9 +182,9 @@ export const searchCustomers = asyncHandler(async (req, res) => {
 
   const filter = { isActive: true };
   if (q) filter.$or = [
-    { name: new RegExp(q, 'i') },
-    { phone: new RegExp(q, 'i') },
-    { customerId: new RegExp(q, 'i') },
+    { name: new RegExp(escapeRegex(q), 'i') },
+    { phone: new RegExp(escapeRegex(q), 'i') },
+    { customerId: new RegExp(escapeRegex(q), 'i') },
   ];
 
   const skip = (Number(page) - 1) * Number(limit);
@@ -457,6 +458,33 @@ export const getSaleInvoice = asyncHandler(async (req, res) => {
     console.log('DEBUG: Error fetching tenant:', err.message);
   }
   
+  // ✅ Settings (Business Profile + Printing) override tenant defaults — GSTIN is dynamic
+  let printing = {};
+  let stateName = '';
+  let fssaiNo = '';
+  let logo = '';
+  try {
+    if (req.db) {
+      const Settings = getFranchiseSettingsModel(req.db);
+      // one settings doc per tenant DB — fall back to any doc if tenantId doesn't match exactly
+      const st = (await Settings.findOne({ tenantId: req.tenant._id }).lean())
+              || (await Settings.findOne({}).sort({ updatedAt: -1 }).lean());
+      const bp = st?.businessProfile || {};
+      franchiseName = bp.storeName || franchiseName;
+      address       = bp.address   || address;
+      phone         = bp.phone     || phone;
+      email         = bp.email     || email;
+      gstNo         = bp.gstin     || gstNo;
+      drugLicenseNo = bp.drugLicense || drugLicenseNo;
+      stateName     = bp.stateName || '';
+      fssaiNo       = bp.fssaiNo   || '';
+      logo          = bp.logo      || '';
+      printing      = st?.printing || {};
+    }
+  } catch (err) {
+    console.log('DEBUG: Error fetching settings:', err.message);
+  }
+
   // Enhance invoice with franchise details
   const enhancedInvoice = {
     ...invoice,
@@ -464,8 +492,24 @@ export const getSaleInvoice = asyncHandler(async (req, res) => {
     address,
     phone,
     email,
-    gstNo,
-    drugLicenseNo,
+    gstNo: printing.showGSTIN === false ? '' : gstNo,
+    drugLicenseNo: printing.showDrugLicense === false ? '' : drugLicenseNo,
+    stateName,
+    fssaiNo,
+    logo: printing.showLogo === false ? '' : logo,
+    printSettings: {
+      invoiceTemplate: printing.invoiceTemplate || 'classic',
+      paperSize: printing.paperSize || 'A4',
+      invoiceHeader: printing.invoiceHeader || '',
+      invoiceFooter: printing.invoiceFooter || '',
+      signature: printing.showSignature === false ? '' : (printing.signature || ''),
+      signatoryName: printing.signatoryName || '',
+      accentColor: printing.accentColor || '#0c3b73',
+      autoPrint: !!printing.autoPrint,
+    },
+    termsAndConditions: invoice.termsAndConditions?.length
+      ? invoice.termsAndConditions
+      : (printing.termsAndConditions?.length ? printing.termsAndConditions : undefined),
   };
   
   return res.status(200).json(new apiResponse(200, enhancedInvoice, 'Invoice fetched'));
@@ -490,32 +534,137 @@ export const getSaleInvoiceByNo = asyncHandler(async (req, res) => {
 // POST /api/franchise/pos/sales/returns
 // Process a return bill
 // ────────────────────────────────────────────────────────────────────────────
+/** Next free document number with a prefix, e.g. RTN-2026-0007 (safe vs unique index) */
+const nextDocNo = async (Model, prefix) => {
+  const last = await Model.findOne({ invoiceNo: new RegExp(`^${prefix}`) }).sort({ createdAt: -1 }).select('invoiceNo').lean();
+  let n = last ? parseInt(String(last.invoiceNo).slice(prefix.length), 10) || 0 : 0;
+  for (let i = 0; i < 25; i++) {
+    n += 1;
+    const candidate = `${prefix}${String(n).padStart(4, '0')}`;
+    if (!(await Model.exists({ invoiceNo: candidate }))) return candidate;
+  }
+  return `${prefix}${Date.now()}`;
+};
+
 export const createReturnBill = asyncHandler(async (req, res) => {
-  const { originalInvoiceNo, items, totalReturnAmt, reason } = req.body;
+  const { originalInvoiceNo, items, reason, customerName } = req.body;
   if (!items?.length) return res.status(400).json(new apiResponse(400, null, 'Return items are required'));
 
-  const SaleInvoice = getSaleInvoiceModel(req.db);
-  const Medicine    = getMedicineModel(req.db);
+  const SaleInvoice   = getSaleInvoiceModel(req.db);
+  const Medicine      = getMedicineModel(req.db);
+  const MedicineBatch = getMedicineBatchModel(req.db);
+  const Customer      = getCustomerModel(req.db);
 
-  const year  = new Date().getFullYear();
-  const count = await SaleInvoice.countDocuments({ isReturn: true });
-  const invoiceNo = `RTN-${year}-${String(count + 1).padStart(4, '0')}`;
+  // ── Validate against the ORIGINAL invoice (when given) ──
+  let original = null;
+  if (originalInvoiceNo && String(originalInvoiceNo).trim()) {
+    original = await SaleInvoice.findOne({ invoiceNo: String(originalInvoiceNo).trim(), isReturn: { $ne: true } }).lean();
+    if (!original) return res.status(404).json(new apiResponse(404, null, `Invoice ${originalInvoiceNo} not found`));
+  }
+
+  const keyOf = (i) => `${String(i.medicineId || '')}|${String(i.medicineName || '').trim().toLowerCase()}|${String(i.batchNo || '').trim().toLowerCase()}`;
+  const nameKey = (i) => String(i.medicineName || '').trim().toLowerCase();
+
+  // Already-returned qty per line for this invoice
+  const alreadyReturned = {};
+  if (original) {
+    const prev = await SaleInvoice.find({ isReturn: true, originalInvoiceNo: original.invoiceNo }).lean();
+    prev.forEach(r => (r.items || []).forEach(it => {
+      const k = nameKey(it) + '|' + String(it.batchNo || '').trim().toLowerCase();
+      alreadyReturned[k] = (alreadyReturned[k] || 0) + Math.abs(Number(it.qty) || 0);
+    }));
+  }
+
+  const lines = [];
+  const errors = [];
+  for (const raw of items) {
+    const retQty = Math.abs(parseInt(raw.retQty ?? raw.qty, 10) || 0);
+    if (retQty <= 0) continue;
+
+    let medicineId = raw.medicineId || null;
+    let rate = Number(raw.mrp) || 0;
+    let gstPct = Number(raw.gstPct) || 0;
+    let sold = null;
+
+    if (original) {
+      // match original line by medicineId → name+batch → name
+      sold = (original.items || []).find(it => raw.medicineId && String(it.medicineId) === String(raw.medicineId) && (!raw.batchNo || String(it.batchNo || '') === String(raw.batchNo)))
+          || (original.items || []).find(it => nameKey(it) === nameKey(raw) && String(it.batchNo || '') === String(raw.batchNo || ''))
+          || (original.items || []).find(it => nameKey(it) === nameKey(raw));
+      if (!sold) { errors.push(`${raw.medicineName || 'Item'} was not sold on ${original.invoiceNo}`); continue; }
+
+      const k = nameKey(sold) + '|' + String(sold.batchNo || '').trim().toLowerCase();
+      const remaining = Math.abs(Number(sold.qty) || 0) - (alreadyReturned[k] || 0);
+      if (retQty > remaining) {
+        errors.push(`${sold.medicineName}: only ${Math.max(0, remaining)} can be returned (sold ${sold.qty}, already returned ${alreadyReturned[k] || 0})`);
+        continue;
+      }
+      alreadyReturned[k] = (alreadyReturned[k] || 0) + retQty;
+      medicineId = medicineId || sold.medicineId || null;
+      // refund at the price actually charged (after item discount)
+      const soldQty = Math.abs(Number(sold.qty) || 0);
+      rate = soldQty > 0 && Number(sold.amount) ? Math.abs(Number(sold.amount)) / soldQty : Number(sold.mrp) || rate;
+      gstPct = Number(sold.gstPct) || gstPct;
+    } else if (!medicineId && raw.medicineName) {
+      // Manual return without invoice → resolve medicine by name so stock is restored
+      const med = await Medicine.findOne({ name: new RegExp(`^${escapeRegex(String(raw.medicineName).trim())}$`, 'i') }).select('_id').lean();
+      medicineId = med?._id || null;
+    }
+
+    const amount = Math.round(rate * retQty * 100) / 100;
+    lines.push({
+      medicineId: medicineId || undefined,
+      medicineName: sold?.medicineName || raw.medicineName,
+      batchNo: sold?.batchNo || raw.batchNo || undefined,
+      expiryDate: sold?.expiryDate,
+      qty: -retQty,
+      mrp: Number(sold?.mrp ?? raw.mrp) || rate,
+      gstPct,
+      amount: -amount,
+      _retQty: retQty,
+      _amount: amount,
+    });
+  }
+
+  if (errors.length) return res.status(400).json(new apiResponse(400, { errors }, errors.join('; ')));
+  if (!lines.length) return res.status(400).json(new apiResponse(400, null, 'Enter a return quantity for at least one item'));
+
+  const totalReturnAmt = Math.round(lines.reduce((s, l) => s + l._amount, 0) * 100) / 100;
+  const year = new Date().getFullYear();
+  const invoiceNo = await nextDocNo(SaleInvoice, `RTN-${year}-`);
 
   const returnInvoice = await SaleInvoice.create({
     invoiceNo, invoiceDate: new Date(),
-    customerName: 'Return',
-    items: items.map(i => ({ ...i, qty: -(i.retQty || i.qty), amount: -(i.retAmt || i.amount) })),
+    customerId: original?.customerId,
+    customerName: original?.customerName || customerName || 'Walk-in Customer',
+    customerPhone: original?.customerPhone,
+    items: lines.map(({ _retQty, _amount, ...l }) => l),
+    subtotal: -totalReturnAmt,
     totalAmt: -totalReturnAmt,
-    paymentMode: 'Cash',
+    paymentMode: original?.paymentMode && original.paymentMode !== 'Split' ? original.paymentMode : 'Cash',
     isReturn: true, status: 'Returned',
-    notes: `Return for ${originalInvoiceNo || '—'} — ${reason || ''}`,
+    originalInvoiceNo: original?.invoiceNo || originalInvoiceNo || undefined,
+    returnReason: reason || 'Customer return',
+    notes: `Return for ${original?.invoiceNo || originalInvoiceNo || '—'} — ${reason || ''}`,
   });
 
-  // Re-add stock
-  for (const item of items) {
-    if (item.medicineId && item.retQty > 0) {
-      await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: item.retQty } });
-    }
+  // ── Restore stock (mirror of sale: currentStock + MedicineBatch) ──
+  for (const l of lines) {
+    if (!l.medicineId) continue;
+    await Medicine.findByIdAndUpdate(l.medicineId, { $inc: { currentStock: l._retQty } });
+    const batchFilter = { medicineId: l.medicineId, isActive: true };
+    if (l.batchNo) batchFilter.batchNo = l.batchNo;
+    const batch = await MedicineBatch.findOne(batchFilter).sort({ expiryDate: 1 }).select('_id').lean();
+    if (batch) await MedicineBatch.findByIdAndUpdate(batch._id, { $inc: { qty: l._retQty } });
+  }
+
+  // ── Customer: reduce outstanding first, then lifetime purchase ──
+  if (original?.customerId) {
+    const due = Math.max(0, Number(original.dueAmt) || 0);
+    const dueReduce = Math.min(due, totalReturnAmt);
+    await Customer.findByIdAndUpdate(original.customerId, {
+      $inc: { totalPurchase: -totalReturnAmt, dueAmount: -dueReduce },
+    });
   }
 
   return res.status(201).json(new apiResponse(201, {
@@ -760,8 +909,8 @@ export const getPosInvoices = asyncHandler(async (req, res) => {
   const filter = {};
   if (status && status !== 'All') filter.status = status;
   if (search) filter.$or = [
-    { invoiceNo:    new RegExp(search, 'i') },
-    { customerName: new RegExp(search, 'i') },
+    { invoiceNo:    new RegExp(escapeRegex(search), 'i') },
+    { customerName: new RegExp(escapeRegex(search), 'i') },
   ];
   if (from || to) {
     filter.invoiceDate = {};
@@ -814,8 +963,8 @@ export const getPosOrders = asyncHandler(async (req, res) => {
   const filter = {};
   if (status && status !== 'All') filter.status = status;
   if (search) filter.$or = [
-    { invoiceNo:    new RegExp(search, 'i') },
-    { customerName: new RegExp(search, 'i') },
+    { invoiceNo:    new RegExp(escapeRegex(search), 'i') },
+    { customerName: new RegExp(escapeRegex(search), 'i') },
   ];
 
   const skip = (Number(page) - 1) * Number(limit);
@@ -869,8 +1018,8 @@ export const getSalesReturnsList = asyncHandler(async (req, res) => {
 
   const filter = { status: 'Returned' };
   if (search) filter.$or = [
-    { invoiceNo:    new RegExp(search, 'i') },
-    { customerName: new RegExp(search, 'i') },
+    { invoiceNo:    new RegExp(escapeRegex(search), 'i') },
+    { customerName: new RegExp(escapeRegex(search), 'i') },
   ];
   if (from || to) {
     filter.invoiceDate = {};
@@ -890,9 +1039,10 @@ export const getSalesReturnsList = asyncHandler(async (req, res) => {
       invoiceNo:   r.invoiceNo,
       returnDate:  r.updatedAt || r.invoiceDate,
       customerName:r.customerName || 'Walk-in',
-      amount:      r.netAmt || r.totalAmt,
+      amount:      Math.abs(r.netAmt || r.totalAmt || 0),
       items:       r.items?.length || 0,
-      reason:      r.returnReason || '—',
+      reason:      r.returnReason || (r.notes ? String(r.notes).split('—').pop().trim() : '') || '—',
+      originalInvoiceNo: r.originalInvoiceNo || '',
     })),
     total,
     totalPages: Math.ceil(total / Number(limit)),

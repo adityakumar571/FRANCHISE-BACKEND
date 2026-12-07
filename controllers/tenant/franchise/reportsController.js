@@ -6,6 +6,7 @@ import { getPurchaseInvoiceModel } from '../../../models/tenant/franchise/Purcha
 import { getMedicineModel } from '../../../models/tenant/franchise/Medicine.model.js';
 import { getMedicineBatchModel } from '../../../models/tenant/franchise/MedicineBatch.model.js';
 import { getCustomerModel } from '../../../models/tenant/franchise/Customer.model.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 const dateRange = (from, to) => {
   // If no dates given, return last 90 days by default
@@ -167,7 +168,7 @@ export const getStockReport = asyncHandler(async (req, res) => {
   const Medicine = getMedicineModel(req.db);
 
   const filter = { isActive: true };
-  if (search) filter.$or = [{ name: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ name: new RegExp(escapeRegex(search), 'i') }];
   if (status === 'In Stock')     filter.$expr = { $gt: ['$currentStock', '$reorderLevel'] };
   if (status === 'Low Stock')    { filter.$and = [{ $expr: { $lte: ['$currentStock', '$reorderLevel'] } }, { currentStock: { $gt: 0 } }]; }
   if (status === 'Out of Stock') filter.currentStock = 0;

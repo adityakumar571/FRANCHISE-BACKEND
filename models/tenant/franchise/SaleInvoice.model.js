@@ -32,6 +32,8 @@ const SaleInvoiceSchema = new mongoose.Schema({
   cashierId:    { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   cashierName:  { type: String },
   isReturn:     { type: Boolean, default: false },
+  originalInvoiceNo: { type: String, trim: true, index: true },   // for returns / exchanges
+  returnReason: { type: String, trim: true },
   status:       { type: String, enum: ['Completed', 'Held', 'Cancelled', 'Returned'], default: 'Completed' },
   notes:        { type: String, trim: true },
 }, { timestamps: true });

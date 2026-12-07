@@ -7,6 +7,7 @@ import { asyncHandler } from "../../../utils/asyncHandler.js";
 import { apiResponse } from "../../../utils/apiResponse.js";
 import { getMedicineModel } from "../../../models/tenant/franchise/Medicine.model.js";
 import mongoose from "mongoose";
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 // ── GET /api/franchise/medicines/global-available
 // List all global medicines available for import (with status: already imported or not)
@@ -28,9 +29,9 @@ export const getAvailableGlobalMedicines = asyncHandler(async (req, res) => {
     const filter = { isGlobal: true, isActive: true };
     if (search) {
       filter.$or = [
-        { generic_name: new RegExp(search, "i") },
-        { brand_names: new RegExp(search, "i") },
-        { manufacturer: new RegExp(search, "i") },
+        { generic_name: new RegExp(escapeRegex(search), "i") },
+        { brand_names: new RegExp(escapeRegex(search), "i") },
+        { manufacturer: new RegExp(escapeRegex(search), "i") },
       ];
     }
 

@@ -221,6 +221,38 @@ const supplierSchema = new mongoose.Schema(
           type: Boolean,
           default: true,
         },
+        // ✅ Previously dropped silently by strict mode — needed by Live Rates
+        scheme: {
+          type: String,
+          trim: true,
+        },
+        gstPercent: {
+          type: Number,
+          default: 12,
+          min: 0,
+          max: 28,
+        },
+        hsnCode: {
+          type: String,
+          trim: true,
+        },
+        medicine_id: {
+          type: String,
+          trim: true,
+        },
+        medical_system: {
+          type: String,
+          trim: true,
+        },
+        formulation: {
+          type: String,
+          trim: true,
+        },
+        minOrderQuantity: {
+          type: Number,
+          default: 1,
+          min: 1,
+        },
         description: {
           type: String,
           trim: true,

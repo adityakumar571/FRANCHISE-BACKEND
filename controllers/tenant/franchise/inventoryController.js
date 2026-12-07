@@ -7,6 +7,7 @@ import { getSaleInvoiceModel } from '../../../models/tenant/franchise/SaleInvoic
 import { getStockAdjustmentModel } from '../../../models/tenant/franchise/StockAdjustment.model.js';
 import { getRackModel } from '../../../models/tenant/franchise/Rack.model.js';
 import { getInventoryAuditModel } from '../../../models/tenant/franchise/InventoryAudit.model.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 // ────────────────────────────────────────────────────────────────────────────
 // GET /api/franchise/inventory/dashboard
@@ -100,7 +101,7 @@ export const getStockList = asyncHandler(async (req, res) => {
   const MedicineBatch = getMedicineBatchModel(req.db);
 
   const filter = { isActive: true };
-  if (search) filter.$or = [{ name: new RegExp(search, 'i') }, { barcode: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ name: new RegExp(escapeRegex(search), 'i') }, { barcode: new RegExp(escapeRegex(search), 'i') }];
 
   // Status filter
   if (status === 'In Stock')     filter.$expr = { $gt: ['$currentStock', '$reorderLevel'] };
@@ -250,9 +251,9 @@ export const getDamagedStock = asyncHandler(async (req, res) => {
 
   const baseFilter = { type: { $in: ['damaged'] }, status: 'completed' };
   if (search) baseFilter.$or = [
-    { medicine: new RegExp(search, 'i') },
-    { batch:    new RegExp(search, 'i') },
-    { adjNo:    new RegExp(search, 'i') },
+    { medicine: new RegExp(escapeRegex(search), 'i') },
+    { batch:    new RegExp(escapeRegex(search), 'i') },
+    { adjNo:    new RegExp(escapeRegex(search), 'i') },
   ];
 
   const [items, total] = await Promise.all([
@@ -284,8 +285,8 @@ export const getDeadStock = asyncHandler(async (req, res) => {
 
   const baseFilter = { currentStock: { $lte: 0 }, isActive: true };
   if (search) baseFilter.$or = [
-    { name:     new RegExp(search, 'i') },
-    { category: new RegExp(search, 'i') },
+    { name:     new RegExp(escapeRegex(search), 'i') },
+    { category: new RegExp(escapeRegex(search), 'i') },
   ];
 
   const [items, total] = await Promise.all([
@@ -320,12 +321,12 @@ export const getFastMoving = asyncHandler(async (req, res) => {
   if (period === 'year')  periodStart.setFullYear(now.getFullYear() - 1);
 
   const matchStage = { $match: { invoiceDate: { $gte: periodStart }, status: { $ne: 'Cancelled' } } };
-  if (search) matchStage.$match['items.medicineName'] = new RegExp(search, 'i');
+  if (search) matchStage.$match['items.medicineName'] = new RegExp(escapeRegex(search), 'i');
 
   const top = await SaleInvoice.aggregate([
     { $match: { invoiceDate: { $gte: periodStart }, status: { $ne: 'Cancelled' } } },
     { $unwind: '$items' },
-    ...(search ? [{ $match: { 'items.medicineName': new RegExp(search, 'i') } }] : []),
+    ...(search ? [{ $match: { 'items.medicineName': new RegExp(escapeRegex(search), 'i') } }] : []),
     { $group: { _id: '$items.medicineId', name: { $first: '$items.medicineName' }, totalQty: { $sum: '$items.qty' }, totalSales: { $sum: '$items.amount' } } },
     { $sort: { totalQty: -1 } },
     { $skip: (Number(page) - 1) * Number(limit) },
@@ -360,7 +361,7 @@ export const getSlowMoving = asyncHandler(async (req, res) => {
   const soldSet = new Set(soldIds.map(s => s._id?.toString()));
 
   const medFilter = { isActive: true, currentStock: { $gt: 0 } };
-  if (search) medFilter.$or = [{ name: new RegExp(search, 'i') }];
+  if (search) medFilter.$or = [{ name: new RegExp(escapeRegex(search), 'i') }];
 
   const allMeds  = await Medicine.find(medFilter).lean();
   const slowMeds = allMeds.filter(m => !soldSet.has(m._id.toString()));
@@ -499,7 +500,7 @@ export const getRacks = asyncHandler(async (req, res) => {
 
   const { search = '' } = req.query;
   const filter = { isActive: true };
-  if (search) filter.$or = [{ code: new RegExp(search, 'i') }, { area: new RegExp(search, 'i') }, { description: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ code: new RegExp(escapeRegex(search), 'i') }, { area: new RegExp(escapeRegex(search), 'i') }, { description: new RegExp(escapeRegex(search), 'i') }];
 
   const racks = await Rack.find(filter).lean();
 

@@ -7,6 +7,7 @@ import { getMedicineBatchModel } from "../../../models/tenant/franchise/Medicine
 import { getRackModel } from "../../../models/tenant/franchise/Rack.model.js";
 import { getCounterModel } from "../../../models/tenant/franchise/Counter.model.js";
 import SupplierMaster from "../../../models/SupplierMaster.model.js";
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 // ── GET /api/franchise/medicines?search=&category=&formulation=&company=&status=&page=&limit=&withLocation=
 export const getMedicines = asyncHandler(async (req, res) => {
@@ -48,9 +49,9 @@ export const getMedicines = asyncHandler(async (req, res) => {
   if (filter.isActive === undefined) delete filter.isActive;
   if (search)
     filter.$or = [
-      { name: new RegExp(search, "i") },
-      { salt: new RegExp(search, "i") },
-      { genericName: new RegExp(search, "i") },
+      { name: new RegExp(escapeRegex(search), "i") },
+      { salt: new RegExp(escapeRegex(search), "i") },
+      { genericName: new RegExp(escapeRegex(search), "i") },
     ];
   if (category) filter.category = new RegExp(category, "i");
   if (formulation) filter.formulation = new RegExp(formulation, "i");
@@ -324,6 +325,19 @@ export const createMedicine = asyncHandler(async (req, res) => {
     const { rackId, shelf, row, column } = rackLocation;
     if (rackId && shelf && row && column) {
       rackLocation.position = `${rackId}-${shelf}-${row}-${column}`;
+    }
+  }
+
+  // ── Duplicate check: same name + strength + pack size already exists → don't create again
+  {
+    const { medicineKey } = await import("../../../utils/bulkUploadJobs.js");
+    const key = medicineKey(req.body);
+    const sameName = await Medicine.find({ name: new RegExp(`^\\s*${escapeRegex(String(req.body.name).trim())}\\s*$`, "i") })
+      .select("_id name strength packSize").lean();
+    const dup = sameName.find((m) => medicineKey(m) === key);
+    if (dup) {
+      return res.status(409).json(new apiResponse(409, { existingId: dup._id },
+        `"${dup.name}"${dup.strength ? ` ${dup.strength}` : ""}${dup.packSize ? ` (${dup.packSize})` : ""} already exists — add stock to it instead of creating again`));
     }
   }
 
@@ -1248,298 +1262,159 @@ export const getRackSummary = asyncHandler(async (req, res) => {
 // Upload medicines in bulk from Excel
 export const bulkUploadMedicines = asyncHandler(async (req, res) => {
   const Medicine = getMedicineModel(req.db);
+  const MedicineBatch = getMedicineBatchModel(req.db);
   const Rack = getRackModel(req.db);
+  const { parseAndValidateExcel } = await import("../../../utils/excelParser.js");
+  const { validateMedicineData, prepareMedicineData, prepareBatchData } = await import("../../../utils/medicineMatcher.js");
+  const J = await import("../../../utils/bulkUploadJobs.js");
 
-  // Import utilities
-  const { parseAndValidateExcel } =
-    await import("../../../utils/excelParser.js");
-  const {
-    findMatchingMedicine,
-    validateMedicineData,
-    prepareMedicineData,
-    prepareBatchData,
-  } = await import("../../../utils/medicineMatcher.js");
-
-  // Validate file upload
-  if (!req.file) {
-    return res
-      .status(400)
-      .json(new apiResponse(400, null, "Excel file is required"));
-  }
+  if (!req.file) return res.status(400).json(new apiResponse(400, null, "Excel file is required"));
+  const cleanup = () => { try { if (req.file?.path) fs.unlinkSync(req.file.path); } catch {} };
 
   const { counterId, defaultRackId } = req.body;
-  // counterId is now OPTIONAL - no counter selection needed
+  const force = String(req.body.force) === "true";
+  const runAsync = String(req.body.async) === "true" || String(req.query.async) === "true";
+  const owner = String(req.tenant?._id || "tenant");
 
-  try {
-    console.log(
-      "📤 [bulkUploadMedicines] Starting bulk upload:",
-      req.file.originalname,
-    );
-
-    // Parse and validate Excel
-    const parseResult = parseAndValidateExcel(req.file.path);
-
-    if (!parseResult.success) {
-      return res
-        .status(400)
-        .json(new apiResponse(400, null, parseResult.error));
+  // ── 1. Same file uploaded before? (prevents double stock) ──
+  let buffer;
+  try { buffer = fs.readFileSync(req.file.path); } catch { cleanup(); return res.status(400).json(new apiResponse(400, null, "Could not read uploaded file")); }
+  const hash = J.fileHash(buffer);
+  if (!force) {
+    const prev = await J.findPreviousUpload(req.db, owner, hash);
+    if (prev) {
+      cleanup();
+      return res.status(409).json(new apiResponse(409, { duplicateFile: true, uploadedAt: prev.createdAt, summary: prev.summary },
+        `This exact file was already uploaded on ${new Date(prev.createdAt).toLocaleString("en-IN")}. Upload again only if you really want to.`));
     }
+  }
 
-    const medicines = parseResult.medicines;
+  // ── 2. Parse ──
+  const parseResult = parseAndValidateExcel(buffer, { maxRows: 5000 });
+  if (!parseResult.success) { cleanup(); return res.status(400).json(new apiResponse(400, null, parseResult.error)); }
+  const rows = parseResult.medicines;
 
-    // Verify counter if provided
-    let counter = null;
-    if (counterId) {
-      const Counter = getCounterModel(req.db);
-      counter = await Counter.findById(counterId);
-      if (!counter) {
-        return res
-          .status(400)
-          .json(new apiResponse(400, null, "Counter not found"));
-      }
-    }
+  if (counterId) {
+    const counter = await getCounterModel(req.db).findById(counterId).catch(() => null);
+    if (!counter) { cleanup(); return res.status(400).json(new apiResponse(400, null, "Counter not found")); }
+  }
+  const defaultRack = defaultRackId ? await Rack.findById(defaultRackId).catch(() => null) : null;
+  const rackLocation = defaultRack
+    ? { rackId: defaultRack.code, shelf: 1, row: "A", column: 1, position: `${defaultRack.code}-1-A-1` }
+    : undefined;
 
-    // Verify default rack if provided
-    let defaultRack = null;
-    if (defaultRackId) {
-      defaultRack = await Rack.findById(defaultRackId);
-      if (!defaultRack) {
-        console.warn("⚠️ Default rack not found, will skip rack assignment");
-      }
-    }
+  // ── 3. Process rows (duplicates skipped, never double-added) ──
+  const process = async (onProgress) => {
+    const results = { created: [], updated: [], skipped: [], failed: [],
+      summary: { total: rows.length, created: 0, updated: 0, skipped: 0, failed: 0 } };
 
-    // Process each medicine
-    const results = {
-      created: [],
-      updated: [],
-      failed: [],
-      summary: {
-        total: medicines.length,
-        created: 0,
-        updated: 0,
-        failed: 0,
-      },
-    };
+    // load existing medicines once → fast + consistent matching (name + strength + pack)
+    const existing = new Map();
+    const byNameStrength = new Map();
+    (await Medicine.find({}).select("_id name strength packSize batches").lean()).forEach((m) => {
+      existing.set(J.medicineKey(m), m);
+      byNameStrength.set(`${J.norm(m.name)}|${J.norm(m.strength)}`, m);
+    });
+    const seenInFile = new Map();
 
-    for (let i = 0; i < medicines.length; i++) {
-      const rowData = medicines[i];
-      const rowNumber = i + 2; // +2 because header is row 1, data starts at row 2
-
-      console.log(`📍 [Row ${rowNumber}] Parsing:`, {
-        name: rowData.name,
-        salt: rowData.salt,
-        category: rowData.category,
-        medicalSystem: rowData.medicalSystem,
-        expiryDate: rowData.expiryDate,
-        quantity: rowData.quantity,
-      });
-
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const rowNo = i + 2;
+      const label = row.name || "—";
       try {
-        // Validate row data
-        const validation = validateMedicineData(rowData, rowNumber);
-        if (!validation.valid) {
-          console.log(`⚠️  [Row ${rowNumber}] Validation failed:`, validation.errors);
-          results.failed.push({
-            row: rowNumber,
-            name: rowData.name || "—",
-            reason: validation.errors.join("; "),
-          });
-          results.summary.failed++;
-          continue;
+        const v = validateMedicineData(row, rowNo);
+        if (!v.valid) { results.failed.push({ row: rowNo, name: label, reason: v.errors.join("; ") }); results.summary.failed++; continue; }
+
+        const batch = prepareBatchData(row);
+        const key = J.medicineKey(row);
+        const fileKey = `${key}|${batch?.batchNo || ""}`;
+        if (seenInFile.has(fileKey)) {
+          results.skipped.push({ row: rowNo, name: label, reason: `Duplicate row in file (same as row ${seenInFile.get(fileKey)})` });
+          results.summary.skipped++; continue;
         }
+        seenInFile.set(fileKey, rowNo);
 
-        // Check for existing medicine (case-insensitive matching)
-        const existingMedicine = await findMatchingMedicine(Medicine, {
-          name: rowData.name,
-          salt: rowData.salt,
-          strength: rowData.strength,
-        });
+        const match = existing.get(key) || (!J.norm(row.packSize) ? byNameStrength.get(`${J.norm(row.name)}|${J.norm(row.strength)}`) : null);
 
-        if (existingMedicine) {
-          // UPDATE existing medicine
-          console.log(
-            `✏️  [bulkUploadMedicines] Updating medicine: ${existingMedicine._id}`,
-          );
-
-          // Prepare batch if quantity > 0
-          const batch = prepareBatchData(rowData);
-
-          if (batch) {
-            // Check if batch already exists (handle undefined batches)
-            const batchExists = existingMedicine.batches?.some(
-              (b) => b.batchNo === batch.batchNo,
-            ) || false;
-
-            if (!batchExists) {
-              // Add new batch
-              const updatedMed = await Medicine.findByIdAndUpdate(
-                existingMedicine._id,
-                {
-                  $push: { batches: batch },
-                  updatedBy: req.user?._id,
-                },
-                { new: true, runValidators: true },
-              );
-
-              results.updated.push({
-                row: rowNumber,
-                name: updatedMed.name,
-                action: "batch_added",
-                medicineId: updatedMed._id,
-                batchNo: batch.batchNo,
-                quantity: batch.quantity,
-                createdAt: updatedMed.createdAt,
-                updatedAt: updatedMed.updatedAt,
-              });
-              results.summary.updated++;
-            } else {
-              // Same batch exists - ADD quantity (update existing batch)
-              console.log(
-                `📦 [bulkUploadMedicines] Adding quantity to existing batch ${batch.batchNo} for ${existingMedicine.name}`,
-              );
-
-              const existingBatchIndex = existingMedicine.batches.findIndex(
-                (b) => b.batchNo === batch.batchNo,
-              );
-
-              const oldQty = existingMedicine.batches[existingBatchIndex]?.quantity;
-
-              // Update existing batch - ADD quantity to it
-              const updatedBatches = [...existingMedicine.batches];
-              updatedBatches[existingBatchIndex].quantity += batch.quantity;
-              updatedBatches[existingBatchIndex].availableQty += batch.quantity;
-
-              // Calculate new currentStock from all batches
-              const newCurrentStock = updatedBatches.reduce((sum, b) => sum + (b.quantity || 0), 0);
-
-              const updatedMed = await Medicine.findByIdAndUpdate(
-                existingMedicine._id,
-                {
-                  $set: {
-                    batches: updatedBatches,
-                    currentStock: newCurrentStock,
-                    updatedBy: req.user?._id,
-                  },
-                },
-                { new: true, runValidators: true },
-              );
-
-              results.updated.push({
-                row: rowNumber,
-                name: updatedMed.name,
-                action: "batch_qty_increased",
-                medicineId: updatedMed._id,
-                batchNo: batch.batchNo,
-                addedQty: batch.quantity,
-                previousQty: oldQty,
-                newTotalQty: updatedBatches[existingBatchIndex].quantity,
-                newCurrentStock: newCurrentStock,
-                createdAt: updatedMed.createdAt,
-                updatedAt: updatedMed.updatedAt,
-              });
-              results.summary.updated++;
-            }
-          } else {
-            // No batch to add (quantity = 0)
-            results.failed.push({
-              row: rowNumber,
-              name: rowData.name,
-              reason: "Quantity is 0 and no batch data",
-            });
-            results.summary.failed++;
+        if (match) {
+          if (!batch) {
+            results.skipped.push({ row: rowNo, name: label, reason: "Medicine already exists" });
+            results.summary.skipped++; continue;
           }
-        } else {
-          // CREATE new medicine
-          console.log(
-            `✨ [bulkUploadMedicines] Creating new medicine: ${rowData.name}`,
-          );
-
-          // Prepare medicine data
-          const rackLocation = defaultRack
-            ? {
-                rackId: defaultRack.code,
-                shelf: 1,
-                row: "A",
-                column: 1,
-                position: `${defaultRack.code}-1-A-1`,
-              }
-            : undefined;
-
-          const medicineData = prepareMedicineData(rowData, counterId, null);
-          medicineData.rackLocation = rackLocation;
-
-          // Prepare batch if quantity > 0
-          const batch = prepareBatchData(rowData);
-          if (batch) {
-            medicineData.batches = [batch];
+          const exists = (match.batches || []).some((b) => String(b.batchNo).trim().toLowerCase() === batch.batchNo.toLowerCase())
+            || await MedicineBatch.exists({ medicineId: match._id, batchNo: batch.batchNo });
+          if (exists) {
+            results.skipped.push({ row: rowNo, name: label, reason: `Batch ${batch.batchNo} already exists — not added again` });
+            results.summary.skipped++; continue;
           }
-
-          // Create medicine
-          const newMedicine = await Medicine.create(medicineData);
-
-          results.created.push({
-            row: rowNumber,
-            name: newMedicine.name,
-            action: "created",
-            medicineId: newMedicine._id,
-            batchCount: medicineData.batches?.length || 0,
-            createdAt: newMedicine.createdAt,
-            updatedAt: newMedicine.updatedAt,
+          const doc = await Medicine.findById(match._id);
+          doc.batches.push(batch);
+          doc.updatedBy = req.user?._id;
+          await doc.save(); // pre-save recalculates currentStock
+          await MedicineBatch.create({
+            medicineId: doc._id, batchNo: batch.batchNo, expiryDate: batch.expiryDate, qty: batch.quantity,
+            mrp: batch.mrp, purchasePrice: batch.purchasePrice, ptr: batch.purchasePrice, gst: doc.gstPercent || 0,
+            rackLocation: doc.rackLocation, isActive: true,
           });
+          match.batches = [...(match.batches || []), batch];
+          results.updated.push({ row: rowNo, name: doc.name, action: "batch_added", medicineId: doc._id, batchNo: batch.batchNo, quantity: batch.quantity });
+          results.summary.updated++;
+        } else {
+          const data = prepareMedicineData(row, counterId, null);
+          data.rackLocation = rackLocation;
+          if (batch) data.batches = [batch];
+          data.createdBy = req.user?._id;
+          const med = await Medicine.create(data);
+          if (batch) {
+            await MedicineBatch.create({
+              medicineId: med._id, batchNo: batch.batchNo, expiryDate: batch.expiryDate, qty: batch.quantity,
+              mrp: batch.mrp, purchasePrice: batch.purchasePrice, ptr: batch.purchasePrice, gst: med.gstPercent || 0,
+              rackLocation: med.rackLocation, isActive: true,
+            });
+          }
+          const lean = { _id: med._id, name: med.name, strength: med.strength, packSize: med.packSize, batches: med.batches };
+          existing.set(J.medicineKey(lean), lean);
+          byNameStrength.set(`${J.norm(lean.name)}|${J.norm(lean.strength)}`, lean);
+          results.created.push({ row: rowNo, name: med.name, action: "created", medicineId: med._id, batchCount: batch ? 1 : 0 });
           results.summary.created++;
         }
-      } catch (rowError) {
-        console.error(
-          `❌ [bulkUploadMedicines] Row ${rowNumber} error:`,
-          rowError,
-        );
-        results.failed.push({
-          row: rowNumber,
-          name: rowData.name || "—",
-          reason: rowError.message || "Unknown error",
-        });
+      } catch (err) {
+        const reason = err?.code === 11000 ? "Duplicate (barcode already used)" : (err.message || "Unknown error");
+        results.failed.push({ row: rowNo, name: label, reason });
         results.summary.failed++;
+      } finally {
+        onProgress?.(i + 1, results.summary);
       }
     }
+    await J.logUpload(req.db, { owner, hash, fileName: req.file.originalname, rows: rows.length, summary: results.summary });
+    return results;
+  };
 
-    console.log(
-      "✅ [bulkUploadMedicines] Bulk upload completed:",
-      results.summary,
-    );
-
-    // Clean up temp file
-    try {
-      fs.unlinkSync(req.file.path);
-    } catch (e) {
-      console.warn("⚠️ Failed to delete temp file:", e.message);
-    }
-
-    return res.status(200).json(
-      new apiResponse(
-        200,
-        {
-          summary: results.summary,
-          created: results.created,
-          updated: results.updated,
-          failed: results.failed,
-        },
-        "Bulk upload completed successfully",
-      ),
-    );
-  } catch (error) {
-    console.error("❌ [bulkUploadMedicines] Fatal error:", error);
-
-    // Clean up temp file
-    try {
-      if (req.file?.path) fs.unlinkSync(req.file.path);
-    } catch (e) {
-      // ignore
-    }
-
-    return res
-      .status(500)
-      .json(new apiResponse(500, null, "Bulk upload failed: " + error.message));
+  // async mode → respond immediately with a jobId; frontend polls progress
+  if (runAsync) {
+    const jobId = J.createJob(owner, rows.length, req.file.originalname);
+    res.status(202).json(new apiResponse(202, { jobId, total: rows.length }, "Upload started"));
+    process((done, sum) => J.updateJob(jobId, { processed: done, ...sum }))
+      .then((r) => J.finishJob(jobId, r))
+      .catch((e) => J.finishJob(jobId, null, e.message))
+      .finally(cleanup);
+    return;
   }
+
+  try {
+    const r = await process();
+    return res.status(200).json(new apiResponse(200, r, "Bulk upload completed"));
+  } catch (e) {
+    return res.status(500).json(new apiResponse(500, null, "Bulk upload failed: " + e.message));
+  } finally { cleanup(); }
+});
+
+// ── GET /api/franchise/medicines/bulk-upload/status/:jobId  → live progress
+export const getBulkUploadStatus = asyncHandler(async (req, res) => {
+  const { getJob } = await import("../../../utils/bulkUploadJobs.js");
+  const job = getJob(req.params.jobId, String(req.tenant?._id || "tenant"));
+  if (!job) return res.status(404).json(new apiResponse(404, null, "Upload job not found or expired"));
+  return res.status(200).json(new apiResponse(200, job, job.status));
 });
 
 // ── POST /api/franchise/medicines/bulk-upload/preview

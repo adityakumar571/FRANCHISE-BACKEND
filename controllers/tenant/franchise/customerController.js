@@ -3,6 +3,7 @@ import { asyncHandler } from '../../../utils/asyncHandler.js';
 import { apiResponse } from '../../../utils/apiResponse.js';
 import { getCustomerModel } from '../../../models/tenant/franchise/Customer.model.js';
 import { getSaleInvoiceModel } from '../../../models/tenant/franchise/SaleInvoice.model.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 const TIER_COLORS = { Regular:'#6b7280', Silver:'#94a3b8', Gold:'#d97706', Platinum:'#7c3aed', Diamond:'#0891b2' };
 
@@ -12,7 +13,7 @@ export const getCustomers = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
 
   const filter = {};
-  if (search) filter.$or = [{ name: new RegExp(search, 'i') }, { phone: new RegExp(search, 'i') }, { customerId: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ name: new RegExp(escapeRegex(search), 'i') }, { phone: new RegExp(escapeRegex(search), 'i') }, { customerId: new RegExp(escapeRegex(search), 'i') }];
   if (status === 'Active')   filter.isActive = true;
   if (status === 'Inactive') filter.isActive = false;
   if (tier && tier !== 'All') filter.tier = tier;

@@ -5,6 +5,7 @@ import crypto from "crypto";
 import Razorpay from "razorpay";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { apiResponse } from "../utils/apiResponse.js";
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 /* ─── helpers ─── */
 const isValidId = (id) => mongoose.Types.ObjectId.isValid(id);
@@ -220,7 +221,7 @@ export const getSubscription = asyncHandler(async (req, res) => {
 
   /* search on plan name */
   if (search.trim()) {
-    match["currentPlan.name"] = { $regex: search.trim(), $options: "i" };
+    match["currentPlan.name"] = { $regex: escapeRegex(search.trim()), $options: "i" };
   }
 
   const pipeline = [
@@ -277,8 +278,8 @@ export const getSubscription = asyncHandler(async (req, res) => {
     pipeline.push({
       $match: {
         $or: [
-          { "currentPlan.name":            { $regex: search.trim(), $options: "i" } },
-          { "tenantDetails.schoolName":    { $regex: search.trim(), $options: "i" } },
+          { "currentPlan.name":            { $regex: escapeRegex(search.trim()), $options: "i" } },
+          { "tenantDetails.schoolName":    { $regex: escapeRegex(search.trim()), $options: "i" } },
         ],
       },
     });

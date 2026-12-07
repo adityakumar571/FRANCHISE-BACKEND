@@ -11,6 +11,7 @@ import { getMedicineBatchModel } from '../../../models/tenant/franchise/Medicine
 import { getSupplierModel } from '../../../models/tenant/franchise/Supplier.model.js';
 import { getRackConfigModel } from '../../../models/tenant/franchise/RackConfig.model.js';
 import { getRackAssignmentModel } from '../../../models/tenant/franchise/RackAssignment.model.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 import Supplier from '../../../models/Supplier.model.js'; // ← GLOBAL Supplier Model (where medicines are stored)
 
 
@@ -219,7 +220,7 @@ export const getPurchaseDashboard = asyncHandler(async (req, res) => {
 
   // ── 6. Invoice list with filters & pagination ──
   const invoiceFilter = { billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } };
-  if (search)       invoiceFilter.$or = [{ billNo: new RegExp(search, 'i') }, { supplierName: new RegExp(search, 'i') }];
+  if (search)       invoiceFilter.$or = [{ billNo: new RegExp(escapeRegex(search), 'i') }, { supplierName: new RegExp(escapeRegex(search), 'i') }];
   if (supplier)     invoiceFilter.supplierName  = new RegExp(supplier, 'i');
   if (payment_mode) invoiceFilter.paymentMode   = payment_mode;
   if (statusFilter) invoiceFilter.status        = statusFilter;
@@ -386,7 +387,7 @@ export const getPurchaseOrders = asyncHandler(async (req, res) => {
   const PurchaseOrder = getPurchaseOrderModel(req.db);
 
   const filter = {};
-  if (search) filter.$or = [{ poNo: new RegExp(search, 'i') }, { supplier: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ poNo: new RegExp(escapeRegex(search), 'i') }, { supplier: new RegExp(escapeRegex(search), 'i') }];
   if (status) filter.status = status;
 
   const skip = (Number(page) - 1) * Number(limit);
@@ -589,7 +590,7 @@ export const getGRNList = asyncHandler(async (req, res) => {
   const GRN = getGRNModel(req.db);
 
   const filter = {};
-  if (search) filter.$or = [{ grnNo: new RegExp(search, 'i') }, { supplier: new RegExp(search, 'i') }, { invoiceNo: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ grnNo: new RegExp(escapeRegex(search), 'i') }, { supplier: new RegExp(escapeRegex(search), 'i') }, { invoiceNo: new RegExp(escapeRegex(search), 'i') }];
   if (supplier) filter.supplier = new RegExp(supplier, 'i');
   if (status) filter.status = status;
   if (from || to) {
@@ -1349,7 +1350,7 @@ export const getPurchaseReturns = asyncHandler(async (req, res) => {
   const PurchaseReturn = getPurchaseReturnModel(req.db);
 
   const filter = {};
-  if (search) filter.$or = [{ returnNo: new RegExp(search, 'i') }, { supplier: new RegExp(search, 'i') }, { grnRef: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ returnNo: new RegExp(escapeRegex(search), 'i') }, { supplier: new RegExp(escapeRegex(search), 'i') }, { grnRef: new RegExp(escapeRegex(search), 'i') }];
   if (supplier) filter.supplier = new RegExp(supplier, 'i');
   if (status) filter.status = status;
   if (from || to) {
@@ -1393,77 +1394,70 @@ export const createPurchaseReturn = asyncHandler(async (req, res) => {
   const Medicine = getMedicineModel(req.db);
   const MedicineBatch = getMedicineBatchModel(req.db);
 
-  const count = await PurchaseReturn.countDocuments();
-  const returnNo = `PR-${String(count + 102).padStart(3, '0')}`;
-  const totalAmt = items.reduce((s, i) => s + (Number(i.qty) * Number(i.ptr || 0)), 0);
+  // ── 1. Validate every line BEFORE touching stock ──
+  const errors = [];
+  const plan = []; // { item, medicine, batch, qty }
+  for (const item of items) {
+    const qty = Number(item.qty || 0);
+    if (!item.medicineName) { errors.push('Medicine name missing on a line'); continue; }
+    if (!(qty > 0)) { errors.push(`${item.medicineName}: return quantity must be > 0`); continue; }
+    if (!item.medicineId) { plan.push({ item, medicine: null, batch: null, qty }); continue; } // manual line, no stock link
 
+    const medicine = await Medicine.findById(item.medicineId);
+    if (!medicine) { errors.push(`${item.medicineName}: medicine not found`); continue; }
+
+    let batch = null;
+    if (item.batchNo) {
+      batch = (medicine.batches || []).find(b => b.batchNo === item.batchNo) || null;
+      if (!batch) { errors.push(`${item.medicineName}: batch ${item.batchNo} not found`); continue; }
+    } else {
+      batch = (medicine.batches || []).find(b => b.isActive !== false && (b.availableQty ?? b.quantity ?? 0) > 0) || null;
+    }
+    const available = batch ? (batch.availableQty ?? batch.quantity ?? 0) : (medicine.currentStock || 0);
+    if (qty > available) {
+      errors.push(`${item.medicineName}${batch ? ` (batch ${batch.batchNo})` : ''}: only ${available} in stock, cannot return ${qty}`);
+      continue;
+    }
+    plan.push({ item, medicine, batch, qty });
+  }
+  if (errors.length) return res.status(400).json(new apiResponse(400, { errors }, errors.join('; ')));
+
+  // ── 2. Create return document ──
+  const last = await PurchaseReturn.findOne({ returnNo: /^PR-/ }).sort({ createdAt: -1 }).select('returnNo').lean();
+  let n = last ? parseInt(String(last.returnNo).replace('PR-', ''), 10) || 101 : 101;
+  let returnNo;
+  for (let i = 0; i < 25; i++) {
+    n += 1;
+    const cand = `PR-${String(n).padStart(3, '0')}`;
+    if (!(await PurchaseReturn.exists({ returnNo: cand }))) { returnNo = cand; break; }
+  }
+  returnNo = returnNo || `PR-${Date.now()}`;
+
+  const totalAmt = items.reduce((s, i) => s + (Number(i.qty) * Number(i.ptr || 0)), 0);
   const ret = await PurchaseReturn.create({
     returnNo, supplierId, supplier, grnRef, items,
     totalAmt, status: 'pending', notes,
   });
 
-  // Process returned items - reduce from batches
-  for (const item of items) {
-    if (!item.medicineName || !item.medicineId) continue;
-
-    const medicine = await Medicine.findById(item.medicineId);
+  // ── 3. Deduct stock (batch + ledger + currentStock stay in sync) ──
+  for (const { item, medicine, batch, qty } of plan) {
     if (!medicine) continue;
-
-    const returnQty = Number(item.qty || 0);
-    if (returnQty <= 0) continue;
-
-    // Find the batch with the matching batchNo to reduce quantity
-    if (item.batchNo && medicine.batches.length > 0) {
-      const batch = medicine.batches.find(b => b.batchNo === item.batchNo);
-      if (batch) {
-        // Reduce availableQty from this specific batch
-        const newAvailableQty = Math.max(0, (batch.availableQty || batch.quantity || 0) - returnQty);
-
-        // Update batch
-        await Medicine.findByIdAndUpdate(
-          item.medicineId,
-          {
-            $set: {
-              'batches.$[elem].availableQty': newAvailableQty,
-            },
-          },
-          { arrayFilters: [{ 'elem.batchNo': item.batchNo }] }
-        );
-
-        // Update MedicineBatch ledger if it exists
-        await MedicineBatch.findOneAndUpdate(
-          { medicineId: item.medicineId, batchNo: item.batchNo, isActive: true },
-          { $inc: { qty: -returnQty } }
-        );
-      }
-    } else {
-      // If no batch specified, reduce from any active batch (FIFO - reduce from first)
-      const activeBatch = medicine.batches.find(b => b.isActive && (b.availableQty || b.quantity) > 0);
-      if (activeBatch) {
-        const newAvailableQty = Math.max(0, (activeBatch.availableQty || activeBatch.quantity || 0) - returnQty);
-
-        await Medicine.findByIdAndUpdate(
-          item.medicineId,
-          {
-            $set: {
-              'batches.$[elem].availableQty': newAvailableQty,
-            },
-          },
-          { arrayFilters: [{ 'elem._id': activeBatch._id }] }
-        );
-
-        await MedicineBatch.findOneAndUpdate(
-          { medicineId: item.medicineId, batchNo: activeBatch.batchNo, isActive: true },
-          { $inc: { qty: -returnQty } }
-        );
-      }
+    if (batch) {
+      const newAvailable = (batch.availableQty ?? batch.quantity ?? 0) - qty;
+      await Medicine.updateOne(
+        { _id: medicine._id },
+        { $set: { 'batches.$[elem].availableQty': newAvailable } },
+        { arrayFilters: [{ 'elem._id': batch._id }] }
+      );
+      await MedicineBatch.findOneAndUpdate(
+        { medicineId: medicine._id, batchNo: batch.batchNo, isActive: true },
+        { $inc: { qty: -qty } }
+      );
     }
-
-    // Update medicine currentStock via pre-hook (it sums up all batch availableQty)
-    await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: -returnQty } });
+    await Medicine.updateOne({ _id: medicine._id }, { $inc: { currentStock: -qty } });
   }
 
-  return res.status(201).json(new apiResponse(201, { _id: ret._id, returnNo: ret.returnNo }, 'Purchase return submitted'));
+  return res.status(201).json(new apiResponse(201, { _id: ret._id, returnNo: ret.returnNo, totalAmt }, 'Purchase return submitted'));
 });
 
 // ── GET /api/franchise/purchase/supplier-ledger?supplierId=&from=&to=&page=&limit=

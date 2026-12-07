@@ -10,6 +10,8 @@ const FranchiseSettingsSchema = new mongoose.Schema({
     address:      { type: String, trim: true },
     gstin:        { type: String, trim: true },
     drugLicense:  { type: String, trim: true },
+    stateName:    { type: String, trim: true },      // for GST place of supply
+    fssaiNo:      { type: String, trim: true },
     logo:         { type: String, trim: true },
   },
   notifications: {
@@ -23,7 +25,14 @@ const FranchiseSettingsSchema = new mongoose.Schema({
   printing: {
     invoiceHeader: { type: String, trim: true },
     invoiceFooter: { type: String, trim: true },
-    paperSize:     { type: String, enum: ['A4', 'A5', 'Thermal 80mm'], default: 'A4' },
+    paperSize:     { type: String, enum: ['A4', 'A5', 'Thermal 80mm', 'Thermal 58mm'], default: 'A4' },
+    // ✅ Invoice template + authorised signature
+    invoiceTemplate: { type: String, enum: ['classic', 'modern', 'compact', 'thermal'], default: 'classic' },
+    signature:       { type: String },                 // Cloudinary URL (from /api/upload/uploadImage)
+    signatoryName:   { type: String, trim: true },     // printed below signature
+    showSignature:   { type: Boolean, default: true },
+    termsAndConditions: [{ type: String, trim: true }],
+    accentColor:     { type: String, trim: true, default: '#0c3b73' },
     showLogo:      { type: Boolean, default: true },
     showGSTIN:     { type: Boolean, default: true },
     showDrugLicense:{ type: Boolean, default: true },

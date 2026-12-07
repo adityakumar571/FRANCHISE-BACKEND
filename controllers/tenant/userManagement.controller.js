@@ -3,6 +3,7 @@ import { apiResponse } from '../../utils/apiResponse.js'
 import { getUserModel } from '../../models/tenant/user.model.js'
 import { getUserAccessModel } from '../../models/tenant/UserAccess.model.js'
 import { getMenuAccessModel } from '../../models/tenant/MenuAccess.model.js'
+import { escapeRegex } from '../../utils/wholesalePricing.js';
 
 // Default module access per role
 const DEFAULT_ACCESS = {
@@ -31,7 +32,7 @@ export const getUsers = asyncHandler(async (req, res) => {
   if (role)   filter.role = role
   if (status) filter.isActive = status === 'active'
   if (search) {
-    const re = new RegExp(search.trim(), 'i')
+    const re = new RegExp(escapeRegex(search.trim()), 'i')
     filter.$or = [{ name: re }, { userId: re }, { phone: re }, { email: re }]
   }
 

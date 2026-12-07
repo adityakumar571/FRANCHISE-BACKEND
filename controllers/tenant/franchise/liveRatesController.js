@@ -1,542 +1,650 @@
-/**
- * ⚠️ DEPRECATED CONTROLLER - Uses TENANT-SPECIFIC suppliers (WRONG!)
- *
- * ✅ CORRECT APPROACH: Use FranchiseSupplierController.js instead
- * ✅ CORRECT API: /api/franchise-suppliers/medicines/compare/:name
- *
- * This controller queries tenant database suppliers which should be empty.
- * All medicine comparisons should use the main supplier database (cloudFranchaize.suppliers)
- * with 3 global suppliers managed by Super Admin.
- *
- * @deprecated Use FranchiseSupplierController instead
- */
-
 /* eslint-disable */
+/**
+ * Live Wholesale Rates — Franchise portal
+ *
+ * Data source: GLOBAL suppliers (main DB, Supplier.medicines[]) managed by
+ * suppliers themselves / Super Admin. Orders are saved in the franchise's
+ * tenant DB as PurchaseOrders (source: live_rates_module) WITH supplierId,
+ * so the supplier sees them in their portal.
+ *
+ * Pricing formula lives in utils/wholesalePricing.js (shared everywhere).
+ */
+import mongoose from "mongoose";
 import { asyncHandler } from "../../../utils/asyncHandler.js";
 import { apiResponse } from "../../../utils/apiResponse.js";
-import { getMedicineModel } from "../../../models/tenant/franchise/Medicine.model.js";
-import { getMedicineBatchModel } from "../../../models/tenant/franchise/MedicineBatch.model.js";
-import { getSupplierModel } from "../../../models/tenant/franchise/Supplier.model.js";
-import { getLiveWholesaleRateModel } from "../../../models/tenant/franchise/LiveWholesaleRate.model.js";
 import { getPurchaseOrderModel } from "../../../models/tenant/franchise/PurchaseOrder.model.js";
+import { getPurchaseReturnModel } from "../../../models/tenant/franchise/PurchaseReturn.model.js";
+import Supplier from "../../../models/Supplier.model.js";
+import {
+  safeRegex,
+  escapeRegex,
+  pricingStages,
+  computePricing,
+  parseScheme,
+  deliveryToDays,
+} from "../../../utils/wholesalePricing.js";
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const fmtDate = (d) =>
+  d ? new Date(d).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : "—";
+
+/** $match for available medicines, optionally filtered by search text */
+const medicineMatch = (q = "", extra = {}) => {
+  const m = { "medicines.isAvailable": true, ...extra };
+  if (q && String(q).trim()) {
+    const rx = safeRegex(q);
+    m.$or = [
+      { "medicines.name": rx },
+      { "medicines.genericName": rx },
+      { "medicines.brand": rx },
+      { "medicines.manufacturer": rx },
+    ];
+  }
+  return m;
+};
+
+/** Flat rows: one per (supplier × medicine) with pricing */
+const fetchSupplierRows = async ({ q = "", supplierId = "", extraMatch = {}, limit = 0 } = {}) => {
+  const supplierMatch = { status: "Active" };
+  if (supplierId && mongoose.isValidObjectId(supplierId)) supplierMatch._id = new mongoose.Types.ObjectId(supplierId);
+
+  const pipeline = [
+    { $match: supplierMatch },
+    { $unwind: "$medicines" },
+    { $match: medicineMatch(q, extraMatch) },
+    ...pricingStages("$medicines"),
+    {
+      $project: {
+        supplierId: "$_id",
+        supplierName: "$companyName",
+        rating: { $ifNull: ["$rating", 3] },
+        deliveryTime: { $ifNull: ["$deliveryTime", "Next Day"] },
+        minimumOrderValue: { $ifNull: ["$minimumOrderValue", 0] },
+        medicineId: "$medicines._id",
+        name: "$medicines.name",
+        genericName: "$medicines.genericName",
+        manufacturer: "$medicines.manufacturer",
+        category: "$medicines.category",
+        strength: "$medicines.strength",
+        packSize: "$medicines.packSize",
+        mrp: "$medicines.mrp",
+        supplierPrice: "$medicines.supplierPrice",
+        discount: "$medicines.discount",
+        gstPercent: "$medicines.gstPercent",
+        scheme: "$medicines.scheme",
+        stock: { $ifNull: ["$medicines.stock", 0] },
+        minOrderQuantity: { $ifNull: ["$medicines.minOrderQuantity", 1] },
+        expiryDate: "$medicines.expiryDate",
+        updatedAt: "$medicines.updatedAt",
+        effectiveRate: "$pr.effectiveRate",
+      },
+    },
+    { $sort: { effectiveRate: 1 } },
+  ];
+  if (limit) pipeline.push({ $limit: Number(limit) });
+
+  const rows = await Supplier.aggregate(pipeline);
+  return rows.map((r) => ({ ...r, ...computePricing(r) }));
+};
+
+/** Public shape of one supplier offer */
+const offerShape = (r) => ({
+  supplierId: r.supplierId,
+  supplierName: r.supplierName,
+  rating: r.rating,
+  delivery: r.deliveryTime,
+  deliveryDays: deliveryToDays(r.deliveryTime),
+  medicineId: r.medicineId,
+  medicine: r.name,
+  genericName: r.genericName,
+  manufacturer: r.manufacturer,
+  strength: r.strength || "",
+  packSize: r.packSize || "",
+  mrp: r.mrp,
+  basicRate: r.supplierPrice,
+  tradeDiscountPct: r.tradeDiscountPct,
+  netRate: r.netRate,
+  gstPct: r.gstPct,
+  effectiveRate: r.effectiveRate,
+  schemeRate: r.schemeRate,
+  scheme: r.scheme || "",
+  hasScheme: r.hasScheme,
+  mrpDiscountPct: r.mrpDiscountPct,
+  stock: r.stock,
+  inStock: r.stock > 0,
+  minOrderQuantity: r.minOrderQuantity || 1,
+});
+
+/**
+ * Narrow a fuzzy search to ONE product so we never compare
+ * "Dolo 650" with "Dolo 500". Exact (case-insensitive) name wins,
+ * otherwise the name of the cheapest partial match.
+ */
+const narrowToSingleMedicine = (rows, query) => {
+  if (!rows.length) return rows;
+  const qn = String(query).trim().toLowerCase();
+  const exact = rows.filter((r) => String(r.name).trim().toLowerCase() === qn);
+  const pickName = exact.length ? exact[0].name : rows[0].name;
+  const pickStrength = (exact[0] || rows[0]).strength || "";
+  return rows.filter(
+    (r) =>
+      String(r.name).trim().toLowerCase() === String(pickName).trim().toLowerCase() &&
+      String(r.strength || "").toLowerCase() === String(pickStrength).toLowerCase(),
+  );
+};
+
+/** Ranking: in-stock first, then landed cost after scheme, then delivery */
+const rankOffers = (a, b) =>
+  (b.stock > 0) - (a.stock > 0) || a.schemeRate - b.schemeRate || deliveryToDays(a.deliveryTime) - deliveryToDays(b.deliveryTime);
 
 // ── GET /api/franchise/live-rates ───────────────────────────────────────────
 export const getLiveRates = asyncHandler(async (req, res) => {
-  const {
-    q = "",
-    strength = "",
-    pack_size = "",
-    page = 1,
-    limit = 20,
-  } = req.query;
+  const { q = "", strength = "", pack_size = "", category = "", page = 1, limit = 20 } = req.query;
+  const pg = Math.max(1, Number(page) || 1);
+  const lim = Math.min(100, Math.max(1, Number(limit) || 20));
 
-  // Use global Supplier collection (main DB)
-  const { default: Supplier } = await import("../../../models/Supplier.model.js");
+  const extra = {};
+  if (strength) extra["medicines.strength"] = safeRegex(strength);
+  if (pack_size) extra["medicines.packSize"] = safeRegex(pack_size);
+  if (category) extra["medicines.category"] = category;
+  const match = medicineMatch(q, extra);
 
-  const matchMedicine = { 'medicines.isAvailable': true };
-  if (q) matchMedicine.$or = [
-    { 'medicines.name': new RegExp(q, 'i') },
-    { 'medicines.genericName': new RegExp(q, 'i') },
-  ];
-  if (strength) matchMedicine['medicines.strength'] = new RegExp(strength, 'i');
-  if (pack_size) matchMedicine['medicines.packSize'] = new RegExp(pack_size, 'i');
+  const base = [{ $match: { status: "Active" } }, { $unwind: "$medicines" }, { $match: match }];
 
-  const pipeline = [
-    { $match: { status: 'Active' } },
-    { $unwind: '$medicines' },
-    { $match: matchMedicine },
+  const grouped = [
+    ...base,
+    ...pricingStages("$medicines"),
+    { $sort: { "pr.effectiveRate": 1 } },
     {
       $group: {
-        _id: '$medicines.name',
-        strength:       { $first: '$medicines.strength' },
-        packSize:       { $first: '$medicines.packSize' },
-        lowestPrice:    { $min: { $multiply: ['$medicines.supplierPrice', 1.12] } },
-        highestPrice:   { $max: { $multiply: ['$medicines.supplierPrice', 1.12] } },
-        avgPrice:       { $avg: { $multiply: ['$medicines.supplierPrice', 1.12] } },
+        _id: { name: { $toLower: { $trim: { input: "$medicines.name" } } }, strength: { $ifNull: ["$medicines.strength", ""] } },
+        name: { $first: "$medicines.name" },
+        genericName: { $first: "$medicines.genericName" },
+        strength: { $first: "$medicines.strength" },
+        packSize: { $first: "$medicines.packSize" },
+        category: { $first: "$medicines.category" },
+        mrp: { $max: "$medicines.mrp" },
+        lowestPrice: { $min: "$pr.effectiveRate" },
+        highestPrice: { $max: "$pr.effectiveRate" },
+        avgPrice: { $avg: "$pr.effectiveRate" },
+        bestSupplier: { $first: "$companyName" },
+        bestSupplierId: { $first: "$_id" },
         suppliersCount: { $sum: 1 },
+        inStockSuppliers: { $sum: { $cond: [{ $gt: ["$medicines.stock", 0] }, 1, 0] } },
+        totalStock: { $sum: { $ifNull: ["$medicines.stock", 0] } },
+        lastUpdated: { $max: "$medicines.updatedAt" },
       },
     },
-    { $sort: { _id: 1 } },
-    { $skip: (Number(page) - 1) * Number(limit) },
-    { $limit: Number(limit) },
+    { $sort: { name: 1 } },
   ];
 
-  const [grouped, countAgg, activeSuppliers] = await Promise.all([
-    Supplier.aggregate(pipeline),
-    Supplier.aggregate([
-      { $match: { status: 'Active' } },
-      { $unwind: '$medicines' },
-      { $match: matchMedicine },
-      { $group: { _id: '$medicines.name' } },
-      { $count: 'total' },
-    ]),
-    Supplier.countDocuments({ status: 'Active' }),
+  const dayAgo = new Date(Date.now() - 86400000);
+  const [rows, countAgg, activeSuppliers, cats, updated24h, strengths, packs] = await Promise.all([
+    Supplier.aggregate([...grouped, { $skip: (pg - 1) * lim }, { $limit: lim }]),
+    Supplier.aggregate([...grouped, { $count: "total" }]),
+    Supplier.countDocuments({ status: "Active" }),
+    Supplier.aggregate([...base, { $group: { _id: "$medicines.category" } }]),
+    Supplier.aggregate([...base, { $match: { "medicines.updatedAt": { $gte: dayAgo } } }, { $count: "n" }]),
+    Supplier.aggregate([...base, { $group: { _id: "$medicines.strength" } }, { $match: { _id: { $nin: [null, ""] } } }, { $sort: { _id: 1 } }, { $limit: 60 }]),
+    Supplier.aggregate([...base, { $group: { _id: "$medicines.packSize" } }, { $match: { _id: { $nin: [null, ""] } } }, { $sort: { _id: 1 } }, { $limit: 60 }]),
   ]);
 
   const total = countAgg[0]?.total || 0;
-  const result = grouped.map((g) => ({
-    name: g._id,
-    strength: g.strength || '—',
-    pack: g.packSize || '—',
-    lowestPrice:    +g.lowestPrice.toFixed(2),
-    highestPrice:   +g.highestPrice.toFixed(2),
-    avgPrice:       +g.avgPrice.toFixed(2),
-    trend: '—',
-    up: g.lowestPrice < g.avgPrice,
-    suppliersCount: g.suppliersCount,
-  }));
+  const medicines = rows.map((g) => {
+    const spreadPct = g.highestPrice > 0 ? ((g.highestPrice - g.lowestPrice) / g.highestPrice) * 100 : 0;
+    return {
+      name: g.name,
+      genericName: g.genericName || "",
+      strength: g.strength || "—",
+      pack: g.packSize || "—",
+      category: g.category || "",
+      mrp: round2(g.mrp),
+      lowestPrice: round2(g.lowestPrice),
+      highestPrice: round2(g.highestPrice),
+      avgPrice: round2(g.avgPrice),
+      // "trend" = how much you save by choosing the cheapest supplier
+      spreadPct: round2(spreadPct),
+      trend: g.suppliersCount > 1 ? `Save ${round2(spreadPct)}%` : "Single supplier",
+      up: spreadPct > 0,
+      bestSupplier: g.bestSupplier,
+      bestSupplierId: g.bestSupplierId,
+      suppliersCount: g.suppliersCount,
+      inStockSuppliers: g.inStockSuppliers,
+      totalStock: g.totalStock,
+      lastUpdated: g.lastUpdated,
+    };
+  });
 
   return res.status(200).json(
     new apiResponse(200, {
-      medicines: result,
+      medicines,
       total,
-      totalPages: Math.ceil(total / Number(limit)),
-      currentPage: Number(page),
+      totalPages: Math.max(1, Math.ceil(total / lim)),
+      currentPage: pg,
       kpi: {
         totalMedicines: total,
-        ratesUpdated:   total,
+        ratesUpdated: updated24h[0]?.n || 0, // supplier rates changed in last 24h
         activeSuppliers,
-        categories: 0,
+        categories: cats.filter((c) => c._id).length,
+      },
+      filters: {
+        strengths: strengths.map((s) => s._id),
+        packSizes: packs.map((p) => p._id),
+        categories: cats.map((c) => c._id).filter(Boolean).sort(),
       },
     }, "Live rates fetched"),
   );
 });
-// ── GET /api/franchise/live-rates/compare?medicine= ─────────────────────────
+
+// ── GET /api/franchise/live-rates/compare-suppliers?medicine= ───────────────
 export const compareSuppliers = asyncHandler(async (req, res) => {
   const { medicine = "" } = req.query;
+  if (!medicine) return res.status(400).json(new apiResponse(400, null, "Medicine name is required"));
 
-  if (!medicine) {
-    return res.status(400).json(new apiResponse(400, null, 'Medicine name is required'));
-  }
-
-  const { default: Supplier } = await import("../../../models/Supplier.model.js");
-
-  const pipeline = [
-    { $match: { status: 'Active' } },
-    { $unwind: '$medicines' },
-    {
-      $match: {
-        'medicines.isAvailable': true,
-        $or: [
-          { 'medicines.name': new RegExp(medicine, 'i') },
-          { 'medicines.genericName': new RegExp(medicine, 'i') },
-        ]
-      }
-    },
-    {
-      $project: {
-        supplierName: '$companyName',
-        rating: { $ifNull: ['$rating', 0] },
-        mrp: '$medicines.mrp',
-        supplierPrice: '$medicines.supplierPrice',
-        effectiveRate: { $round: [{ $multiply: ['$medicines.supplierPrice', 1.12] }, 2] },
-        discountPct: { $round: [{ $multiply: [{ $divide: [{ $subtract: ['$medicines.mrp', '$medicines.supplierPrice'] }, '$medicines.mrp'] }, 100] }, 2] },
-        scheme: { $ifNull: ['$medicines.scheme', 'No Scheme'] },
-        stock: '$medicines.stock',
-        deliveryDays: { $ifNull: ['$deliveryDays', 1] },
-      }
-    },
-    { $sort: { effectiveRate: 1 } }
-  ];
-
-  const rates = await Supplier.aggregate(pipeline);
-
-  const result = rates.map((r, i) => ({
-    id: r._id,
-    name: r.supplierName,
-    verified: r.rating >= 4,
-    rating: r.rating || 3,
-    priceMRP: r.mrp,
-    yourPrice: r.effectiveRate,
-    discount: `${r.discountPct}%`,
-    scheme: r.scheme,
-    stock: r.stock > 0 ? 'In Stock' : 'Out of Stock',
-    stockQty: r.stock,
-    delivery: `${r.deliveryDays} Day${r.deliveryDays > 1 ? 's' : ''}`,
-    best: i === 0,
-  }));
-
-  const savings = result.length > 1
-    ? +(result[result.length - 1].yourPrice - result[0].yourPrice).toFixed(2)
-    : 0;
+  const rows = narrowToSingleMedicine(await fetchSupplierRows({ q: medicine }), medicine).sort(rankOffers);
+  const offers = rows.map((r, i) => ({ ...offerShape(r), best: i === 0 }));
+  const prices = offers.map((o) => o.schemeRate);
+  const savings = prices.length > 1 ? round2(Math.max(...prices) - Math.min(...prices)) : 0;
 
   return res.status(200).json(
-    new apiResponse(200, { medicine, suppliers: result, savings }, 'Supplier comparison fetched'),
+    new apiResponse(200, { medicine: offers[0]?.medicine || medicine, suppliers: offers, savings }, "Supplier comparison fetched"),
   );
 });
 
 // ── GET /api/franchise/live-rates/price-history?medicine=&days=30 ───────────
+// Real data: this franchise's own purchase-order rates + today's live rates.
 export const getPriceHistory = asyncHandler(async (req, res) => {
-  const { medicine = "Paracetamol 650mg", days = 30 } = req.query;
-  const Medicine = getMedicineModel(req.db);
-  const med = await Medicine.findOne({
-    name: new RegExp(medicine, "i"),
-  }).lean();
-  const base = med?.purchasePrice || 15;
+  const { medicine = "", days = 30 } = req.query;
+  const nDays = Math.min(365, Math.max(1, Number(days) || 30));
+  if (!medicine) return res.status(400).json(new apiResponse(400, null, "Medicine name is required"));
 
-  const history = [];
-  for (let i = Number(days) - 1; i >= 0; i--) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
+  const PO = getPurchaseOrderModel(req.db);
+  const since = new Date(Date.now() - nDays * 86400000);
+  const rx = new RegExp(`^${escapeRegex(String(medicine).trim())}`, "i");
+
+  const purchases = await PO.aggregate([
+    { $match: { createdAt: { $gte: since }, status: { $nin: ["cancelled", "Cancelled", "draft"] } } },
+    { $unwind: "$items" },
+    { $match: { "items.medicineName": rx, "items.ptr": { $gt: 0 } } },
+    {
+      $group: {
+        _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: "Asia/Kolkata" } },
+        price: { $avg: "$items.ptr" },
+        qty: { $sum: { $ifNull: ["$items.orderedQty", 0] } },
+        suppliers: { $addToSet: "$supplier" },
+      },
+    },
+    { $sort: { _id: 1 } },
+  ]);
+
+  const history = purchases.map((p) => ({
+    date: p._id,
+    month: new Date(p._id).toLocaleDateString("en-IN", { day: "2-digit", month: "short" }),
+    price: round2(p.price),
+    qty: p.qty,
+    suppliers: p.suppliers,
+    source: "purchase",
+  }));
+
+  // Today's live market
+  const live = narrowToSingleMedicine(await fetchSupplierRows({ q: medicine }), medicine);
+  const liveBest = live.length ? Math.min(...live.map((r) => r.effectiveRate)) : null;
+  if (liveBest !== null) {
     history.push({
-      month: d.toLocaleDateString("en-IN", { day: "2-digit", month: "short" }),
-      price: +(base + (Math.sin(i / 5) * 2 + Math.random() * 0.5)).toFixed(2),
+      date: new Date().toISOString().split("T")[0],
+      month: "Today (Live)",
+      price: round2(liveBest),
+      source: "live",
     });
   }
 
+  const prices = history.map((h) => h.price);
   return res.status(200).json(
-    new apiResponse(
-      200,
-      {
-        medicine: med?.name || medicine,
-        history,
-        minPrice: +Math.min(...history.map((h) => h.price)).toFixed(2),
-        maxPrice: +Math.max(...history.map((h) => h.price)).toFixed(2),
-        avgPrice: +(
-          history.reduce((s, h) => s + h.price, 0) / history.length
-        ).toFixed(2),
-      },
-      "Price history fetched",
-    ),
+    new apiResponse(200, {
+      medicine: live[0]?.name || medicine,
+      history,
+      minPrice: prices.length ? round2(Math.min(...prices)) : 0,
+      maxPrice: prices.length ? round2(Math.max(...prices)) : 0,
+      avgPrice: prices.length ? round2(prices.reduce((s, p) => s + p, 0) / prices.length) : 0,
+      liveBest: liveBest !== null ? round2(liveBest) : null,
+      liveSuppliers: live.length,
+      note: purchases.length ? null : "No purchase history in this period — showing current live rate only",
+    }, "Price history fetched"),
   );
 });
 
 // ── GET /api/franchise/live-rates/best-deal?medicine= ───────────────────────
 export const getBestDeal = asyncHandler(async (req, res) => {
   const { medicine = "" } = req.query;
-  if (!medicine)
-    return res.status(400).json(new apiResponse(400, null, "Medicine name required"));
+  if (!medicine) return res.status(400).json(new apiResponse(400, null, "Medicine name required"));
 
-  const { default: Supplier } = await import("../../../models/Supplier.model.js");
+  const rows = narrowToSingleMedicine(await fetchSupplierRows({ q: medicine }), medicine).sort(rankOffers);
+  if (!rows.length) return res.status(404).json(new apiResponse(404, null, "No supplier found for this medicine"));
 
-  const pipeline = [
-    { $match: { status: 'Active' } },
-    { $unwind: '$medicines' },
-    {
-      $match: {
-        'medicines.isAvailable': true,
-        $or: [
-          { 'medicines.name': new RegExp(medicine, 'i') },
-          { 'medicines.genericName': new RegExp(medicine, 'i') },
-        ]
-      }
-    },
-    {
-      $project: {
-        supplierName:  '$companyName',
-        medicineName:  '$medicines.name',
-        basicRate:     '$medicines.supplierPrice',
-        mrp:           '$medicines.mrp',
-        discountPct:   { $round: [{ $multiply: [{ $divide: [{ $subtract: ['$medicines.mrp', '$medicines.supplierPrice'] }, '$medicines.mrp'] }, 100] }, 2] },
-        scheme:        { $ifNull: ['$medicines.scheme', 'No Scheme'] },
-        effectiveRate: { $round: [{ $multiply: ['$medicines.supplierPrice', 1.12] }, 2] },
-        stock:         '$medicines.stock',
-        deliveryDays:  { $ifNull: ['$deliveryDays', 1] },
-      }
-    },
-    { $sort: { effectiveRate: 1 } },
-    { $limit: 1 }
-  ];
-
-  const [best] = await Supplier.aggregate(pipeline);
-
-  if (!best)
-    return res.status(404).json(new apiResponse(404, null, "No supplier found for this medicine"));
-
+  const best = rows[0];
+  const worst = Math.max(...rows.map((r) => r.schemeRate));
   return res.status(200).json(
     new apiResponse(200, {
-      medicine:     best.medicineName,
-      supplierName: best.supplierName,
-      basicRate:    best.basicRate,
-      effectiveRate: best.effectiveRate,
-      scheme:       best.scheme,
-      discount:     `${best.discountPct}%`,
-      stock:        best.stock,
-      delivery:     `${best.deliveryDays} Day(s)`,
-      savings:      +(best.mrp - best.effectiveRate).toFixed(2),
+      ...offerShape(best),
+      discount: `${best.tradeDiscountPct}%`,
+      savings: round2(worst - best.schemeRate), // vs most expensive supplier
+      savingsVsMrp: round2(best.mrp - best.schemeRate),
+      alternatives: rows.slice(1, 5).map(offerShape),
+      totalSuppliers: rows.length,
     }, "Best deal fetched"),
   );
 });
 
-// ── GET /api/franchise/live-rates/supplier-stock?supplierId= ────────────────
+// ── GET /api/franchise/live-rates/supplier-stock?supplierId=&medicine= ──────
 export const getSupplierStock = asyncHandler(async (req, res) => {
-  const { supplierId = "", medicine = "" } = req.query;
-  const { default: Supplier } = await import("../../../models/Supplier.model.js");
-
-  const matchSupplier = { status: 'Active' };
-  if (supplierId) matchSupplier._id = supplierId;
-
-  const matchMed = { 'medicines.isAvailable': true };
-  if (medicine) matchMed.$or = [
-    { 'medicines.name': new RegExp(medicine, 'i') },
-    { 'medicines.genericName': new RegExp(medicine, 'i') },
-  ];
-
-  const pipeline = [
-    { $match: matchSupplier },
-    { $unwind: '$medicines' },
-    { $match: matchMed },
-    {
-      $project: {
-        supplier:    '$companyName',
-        medicine:    '$medicines.name',
-        strength:    '$medicines.strength',
-        packSize:    '$medicines.packSize',
-        rate:        { $round: [{ $multiply: ['$medicines.supplierPrice', 1.12] }, 2] },
-        stock:       '$medicines.stock',
-        scheme:      { $ifNull: ['$medicines.scheme', 'No Scheme'] },
-        isAvailable: '$medicines.isAvailable',
-      }
-    },
-    { $sort: { medicine: 1 } },
-    { $limit: 50 }
-  ];
-
-  const rates = await Supplier.aggregate(pipeline);
-
-  return res.status(200).json(new apiResponse(200, rates, "Supplier stock fetched"));
+  const { supplierId = "", medicine = "", limit = 200 } = req.query;
+  const rows = await fetchSupplierRows({ q: medicine, supplierId, limit: Math.min(500, Number(limit) || 200) });
+  const result = rows
+    .map((r) => ({
+      ...offerShape(r),
+      supplier: r.supplierName,
+      rate: r.effectiveRate,
+      isAvailable: true,
+    }))
+    .sort((a, b) => String(a.medicine).localeCompare(String(b.medicine)));
+  return res.status(200).json(new apiResponse(200, result, "Supplier stock fetched"));
 });
 
 // ── GET /api/franchise/live-rates/schemes?medicine= ─────────────────────────
 export const getSchemes = asyncHandler(async (req, res) => {
   const { medicine = "" } = req.query;
-  const { default: Supplier } = await import("../../../models/Supplier.model.js");
+  const rows = await fetchSupplierRows({
+    q: medicine,
+    extraMatch: { "medicines.scheme": { $exists: true, $nin: [null, "", "No Scheme", "none", "None"] } },
+    limit: 300,
+  });
 
-  const matchMed = {
-    'medicines.isAvailable': true,
-    'medicines.scheme': { $exists: true, $ne: null, $ne: '', $ne: 'No Scheme' }
-  };
-  if (medicine) matchMed.$or = [
-    { 'medicines.name': new RegExp(medicine, 'i') },
-    { 'medicines.genericName': new RegExp(medicine, 'i') },
-  ];
-
-  const pipeline = [
-    { $match: { status: 'Active' } },
-    { $unwind: '$medicines' },
-    { $match: matchMed },
-    {
-      $project: {
-        supplier:    '$companyName',
-        medicine:    '$medicines.name',
-        discountPct: { $round: [{ $multiply: [{ $divide: [{ $subtract: ['$medicines.mrp', '$medicines.supplierPrice'] }, '$medicines.mrp'] }, 100] }, 2] },
-        scheme:      '$medicines.scheme',
-        netPrice:    { $round: [{ $multiply: ['$medicines.supplierPrice', 1.12] }, 2] },
-        mrp:         '$medicines.mrp',
-        validity:    { $literal: null },
-      }
-    },
-    { $limit: 30 }
-  ];
-
-  const schemes = await Supplier.aggregate(pipeline);
-
-  const result = schemes.map(s => ({
-    supplier:  s.supplier,
-    medicine:  s.medicine,
-    discount:  `${s.discountPct}%`,
-    scheme:    s.scheme,
-    freeItems: s.scheme?.includes('+') ? `${s.scheme.split('+')[1]?.trim()} Strip(s)` : 'None',
-    target:    null,
-    validity:  new Date(Date.now() + 30 * 86400000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
-    netPrice:  s.netPrice,
-  }));
+  const result = rows
+    .map((r) => {
+      const sch = parseScheme(r.scheme);
+      return {
+        ...offerShape(r),
+        supplier: r.supplierName,
+        medicine: r.name,
+        discount: `${r.tradeDiscountPct}%`,
+        scheme: r.scheme,
+        freeItems: sch ? `${sch.free} free on ${sch.buy}` : "—",
+        target: r.minimumOrderValue ? `₹${r.minimumOrderValue}` : null,
+        validity: r.expiryDate ? `Stock exp. ${fmtDate(r.expiryDate)}` : "Till stock lasts",
+        netPrice: r.schemeRate, // landed cost per unit after scheme
+      };
+    })
+    .sort((a, b) => a.netPrice - b.netPrice);
 
   return res.status(200).json(new apiResponse(200, result, "Schemes fetched"));
 });
 
 // ── GET /api/franchise/live-rates/supplier-ratings ──────────────────────────
+// Real metrics from THIS franchise's orders + returns with each supplier.
 export const getSupplierRatings = asyncHandler(async (req, res) => {
-  const { default: Supplier } = await import("../../../models/Supplier.model.js");
+  const PO = getPurchaseOrderModel(req.db);
+  const PR = getPurchaseReturnModel(req.db);
 
-  const suppliers = await Supplier.find({ status: 'Active' })
-    .select('companyName rating medicines')
-    .lean();
+  const [suppliers, poStats, prStats] = await Promise.all([
+    Supplier.find({ status: "Active" }).select("companyName rating deliveryTime medicines.isAvailable medicines.mrp medicines.supplierPrice medicines.discount").lean(),
+    PO.aggregate([
+      { $match: { supplierId: { $ne: null } } },
+      {
+        $group: {
+          _id: "$supplierId",
+          orders: { $sum: 1 },
+          delivered: { $sum: { $cond: [{ $in: ["$status", ["received", "completed", "Delivered"]] }, 1, 0] } },
+          cancelled: { $sum: { $cond: [{ $in: ["$status", ["cancelled", "Cancelled"]] }, 1, 0] } },
+          value: { $sum: { $ifNull: ["$grandTotal", "$totalAmount"] } },
+        },
+      },
+    ]),
+    PR.aggregate([{ $group: { _id: { $toLower: "$supplier" }, returns: { $sum: 1 } } }]),
+  ]);
 
-  const result = suppliers.map((s) => ({
-    _id:      s._id,
-    supplier: s.companyName,
-    rating:   s.rating || 3.0,
-    onTime:   `${Math.min(99, 80 + Math.floor((s.rating || 3) * 4))}%`,
-    quality:  +((s.rating || 3) - 0.1 + 0.2).toFixed(1),
-    service:  +((s.rating || 3) + 0.1).toFixed(1),
-    returns:  String(Math.floor(50 + (s.rating || 3) * 15)),
-    orders:   Math.floor(80 + (s.rating || 3) * 20),
-    medicines: s.medicines?.filter(m => m.isAvailable)?.length || 0,
-  }));
+  const poMap = Object.fromEntries(poStats.map((p) => [String(p._id), p]));
+  const prMap = Object.fromEntries(prStats.map((p) => [p._id, p.returns]));
+
+  const result = suppliers.map((s) => {
+    const avail = (s.medicines || []).filter((m) => m.isAvailable);
+    const margins = avail.filter((m) => m.mrp > 0).map((m) => computePricing(m).mrpDiscountPct);
+    const avgMargin = margins.length ? round2(margins.reduce((a, b) => a + b, 0) / margins.length) : null;
+    const po = poMap[String(s._id)] || { orders: 0, delivered: 0, cancelled: 0, value: 0 };
+    const closed = po.delivered + po.cancelled;
+    const fulfilment = closed > 0 ? Math.round((po.delivered / closed) * 100) : null;
+    const returns = prMap[String(s.companyName || "").toLowerCase()] || 0;
+    return {
+      _id: s._id,
+      supplier: s.companyName,
+      name: s.companyName,
+      rating: Number(s.rating || 3),
+      delivery: s.deliveryTime || "Next Day",
+      orders: po.orders,
+      orderValue: round2(po.value),
+      onTime: fulfilment !== null ? `${fulfilment}%` : null, // fulfilment rate of closed orders
+      quality: avgMargin !== null ? `${avgMargin}% avg margin` : null,
+      service: returns ? `${returns} return(s)` : null,
+      returns: String(returns),
+      medicines: avail.length,
+    };
+  });
 
   return res.status(200).json(new apiResponse(200, result, "Supplier ratings fetched"));
 });
 
-// ── POST /api/franchise/live-rates/purchase-cart ────────────────────────────
-// Converts cart items to a Purchase Order
-export const placeCartOrder = asyncHandler(async (req, res) => {
-  const {
-    supplierId,
-    supplierName,
-    items,
+// ── Order creation helpers ──────────────────────────────────────────────────
+const nextLiveOrderNo = async (PO) => {
+  const year = new Date().getFullYear();
+  const prefix = `LR-${year}-`;
+  const last = await PO.findOne({ poNo: new RegExp(`^${prefix}`) }).sort({ createdAt: -1 }).select("poNo").lean();
+  let n = last ? parseInt(String(last.poNo).replace(prefix, ""), 10) || 1000 : 1000;
+  // guard against duplicates (unique index on poNo)
+  for (let i = 0; i < 20; i++) {
+    n += 1;
+    const candidate = `${prefix}${String(n).padStart(4, "0")}`;
+    if (!(await PO.exists({ poNo: candidate }))) return candidate;
+  }
+  return `${prefix}${Date.now()}`;
+};
+
+/**
+ * Re-price cart lines from LIVE supplier data (never trust client prices)
+ * and create ONE PurchaseOrder for ONE supplier.
+ */
+const createLiveOrderForSupplier = async (req, { supplierId, supplierName, items, notes }) => {
+  const PO = getPurchaseOrderModel(req.db);
+
+  let supplier = null;
+  if (supplierId && mongoose.isValidObjectId(supplierId)) {
+    supplier = await Supplier.findOne({ _id: supplierId, status: "Active" }).lean();
+  }
+  if (!supplier) throw Object.assign(new Error(`Supplier not found or inactive: ${supplierName || supplierId || "—"}`), { status: 400 });
+
+  const lines = [];
+  const warnings = [];
+  for (const it of items) {
+    const qty = Math.max(1, parseInt(it.qty, 10) || 1);
+    const med =
+      (it.medicineId && supplier.medicines.find((m) => String(m._id) === String(it.medicineId))) ||
+      supplier.medicines.find((m) => String(m.name).trim().toLowerCase() === String(it.medicineName || it.name || "").trim().toLowerCase());
+
+    if (!med || !med.isAvailable) {
+      warnings.push(`${it.medicineName || it.name}: not available with ${supplier.companyName}`);
+      continue;
+    }
+    if (med.minOrderQuantity && qty < med.minOrderQuantity) {
+      warnings.push(`${med.name}: minimum order quantity is ${med.minOrderQuantity}`);
+    }
+    if ((med.stock || 0) < qty) warnings.push(`${med.name}: supplier stock ${med.stock || 0}, ordered ${qty}`);
+
+    const p = computePricing(med);
+    const sch = parseScheme(med.scheme);
+    const freeQty = sch ? Math.floor(qty / sch.buy) * sch.free : 0;
+    const taxable = p.netRate * qty;
+    lines.push({
+      medicineName: med.name,
+      genericName: med.genericName,
+      category: med.category,
+      strength: med.strength,
+      orderedQty: qty + freeQty,
+      pendingQty: qty + freeQty,
+      ptr: p.netRate,
+      mrp: p.mrp,
+      scheme: med.scheme || "",
+      amount: round2(taxable),
+      _gst: round2(taxable * (p.gstPct / 100)),
+      _gross: round2(p.supplierPrice * qty),
+      _paidQty: qty,
+      _freeQty: freeQty,
+    });
+  }
+
+  if (!lines.length) throw Object.assign(new Error(warnings.join("; ") || "No valid items"), { status: 400 });
+
+  const totalMRP = round2(lines.reduce((s, l) => s + l.mrp * l._paidQty, 0));
+  const grossAmt = round2(lines.reduce((s, l) => s + l._gross, 0));
+  const taxable = round2(lines.reduce((s, l) => s + l.amount, 0));
+  const gstAmt = round2(lines.reduce((s, l) => s + l._gst, 0));
+  const grandTotal = round2(taxable + gstAmt);
+
+  if (supplier.minimumOrderValue && grandTotal < supplier.minimumOrderValue) {
+    warnings.push(`${supplier.companyName}: minimum order value is ₹${supplier.minimumOrderValue}`);
+  }
+
+  const poNo = await nextLiveOrderNo(PO);
+  const order = await PO.create({
+    poNo,
+    supplierId: supplier._id,
+    supplier: supplier.companyName,
+    items: lines.map(({ _gst, _gross, _paidQty, _freeQty, ...l }) => l),
+    totalAmount: taxable,
     totalMRP,
-    discountAmt,
+    discountAmt: round2(grossAmt - taxable),
     gstAmt,
     grandTotal,
-  } = req.body;
-  if (!items?.length)
-    return res.status(400).json(new apiResponse(400, null, "Cart is empty"));
-
-  const PurchaseOrder = getPurchaseOrderModel(req.db);
-  const count = await PurchaseOrder.countDocuments();
-  const poNo = `PO-CART-${String(count + 1).padStart(4, "0")}`;
-
-  const po = await PurchaseOrder.create({
-    poNo,
-    supplierId,
-    supplier: supplierName,
-    items: items.map((i) => ({
-      medicineName: i.name || i.medicineName,
-      qty: Number(i.qty),
-      ptr: Number(i.price || i.ptr || 0),
-      amount: Number(i.amount),
-    })),
-    totalAmount: grandTotal || totalMRP,
-    status: "pending",
-  });
-
-  return res.status(201).json(
-    new apiResponse(
-      201,
-      {
-        poId: po._id,
-        poNo: po.poNo,
-        total: grandTotal,
-      },
-      "Order placed from cart",
-    ),
-  );
-});
-
-// ── POST /api/franchise/live-rates/place-order ──────────────────────────────
-export const placeOrder = asyncHandler(async (req, res) => {
-  const { supplierId, supplierName, items, totalMRP, discountAmt, gstAmt, grandTotal, notes } = req.body;
-  if (!items?.length)
-    return res.status(400).json(new apiResponse(400, null, "Items required"));
-
-  const PO = getPurchaseOrderModel(req.db);
-  const count = await PO.countDocuments({ source: "live_rates_module" });
-  const orderId = `LR-${new Date().getFullYear()}-${String(count + 1001).padStart(4, "0")}`;
-
-  const order = await PO.create({
-    poNo: orderId,
-    supplierId: supplierId || undefined,
-    supplier: supplierName,
-    items: items.map((i) => ({
-      medicineName:  i.name || i.medicineName,
-      orderedQty:    Number(i.qty) || 1,          // ✅ correct field name
-      pendingQty:    Number(i.qty) || 1,
-      ptr:           Number(i.price || i.ptr || 0),
-      mrp:           Number(i.mrp || 0),          // ✅ mrp saved
-      scheme:        i.scheme || "",              // ✅ scheme saved
-      amount:        Number(i.amount || 0),
-    })),
-    totalAmount:  grandTotal || 0,
-    totalMRP:     totalMRP  || grandTotal || 0,   // ✅ real totalMRP
-    discountAmt:  discountAmt || 0,               // ✅ real discount
-    gstAmt:       gstAmt || 0,                    // ✅ real GST
-    grandTotal:   grandTotal || 0,
-    totalOrderedQty: items.reduce((s, i) => s + (Number(i.qty) || 1), 0),
+    totalOrderedQty: lines.reduce((s, l) => s + l.orderedQty, 0),
     status: "Pending",
     source: "live_rates_module",
     notes,
+    createdBy: req.user?._id,
   });
+
+  return { orderId: order.poNo, _id: order._id, supplier: supplier.companyName, grandTotal, warnings };
+};
+
+// ── POST /api/franchise/live-rates/place-order ──────────────────────────────
+// Body: { supplierId, supplierName, items[], notes }
+//   OR  { orders: [{ supplierId, supplierName, items[] }], notes }  (multi-supplier cart)
+export const placeOrder = asyncHandler(async (req, res) => {
+  const { orders, notes } = req.body;
+  const groups = Array.isArray(orders) && orders.length ? orders : [req.body];
+
+  if (!groups.some((g) => g?.items?.length)) {
+    return res.status(400).json(new apiResponse(400, null, "Items required"));
+  }
+  const missing = groups.filter((g) => !g.supplierId);
+  if (missing.length) {
+    return res.status(400).json(new apiResponse(400, null, "Every cart item must have a supplier. Please choose a supplier for all items."));
+  }
+
+  const placed = [];
+  const failed = [];
+  for (const g of groups) {
+    try {
+      placed.push(await createLiveOrderForSupplier(req, { ...g, notes: g.notes || notes }));
+    } catch (e) {
+      failed.push({ supplier: g.supplierName || g.supplierId, reason: e.message });
+    }
+  }
+
+  if (!placed.length) {
+    return res.status(400).json(new apiResponse(400, { failed }, failed.map((f) => f.reason).join("; ")));
+  }
 
   return res.status(201).json(
     new apiResponse(201, {
-      orderId: order.poNo,
-      _id: order._id,
-      grandTotal: order.grandTotal,
-    }, "Order placed successfully"),
+      orders: placed,
+      failed,
+      // backward compatibility with single-order callers
+      orderId: placed[0].orderId,
+      _id: placed[0]._id,
+      grandTotal: round2(placed.reduce((s, o) => s + o.grandTotal, 0)),
+    }, placed.length > 1 ? `${placed.length} orders placed (one per supplier)` : "Order placed successfully"),
   );
 });
+
+// ── POST /api/franchise/live-rates/purchase-cart (legacy alias) ─────────────
+export const placeCartOrder = placeOrder;
 
 // ── GET /api/franchise/live-rates/order-tracking/:orderId ───────────────────
-export const getOrderTracking = asyncHandler(async (req, res) => {
-  const { orderId } = req.params;
+const STATUS_STEPS = ["Pending", "Confirmed", "Packed", "In Transit", "Out for Delivery", "Delivered"];
+const STATUS_ALIAS = {
+  pending: "Pending", accepted: "Confirmed", Confirmed: "Confirmed", Packed: "Packed",
+  dispatched: "In Transit", "In Transit": "In Transit", "Out for Delivery": "Out for Delivery",
+  partially_received: "Delivered", received: "Delivered", completed: "Delivered", Delivered: "Delivered",
+  Pending: "Pending", cancelled: "Cancelled", Cancelled: "Cancelled",
+};
 
-  // Use PurchaseOrder instead of LiveOrder (unified tracking)
+const formatOrder = (o) => {
+  const status = STATUS_ALIAS[o.status] || o.status;
+  const stepIdx = STATUS_STEPS.indexOf(status);
+  return {
+    _id: o._id,
+    id: o.poNo,
+    supplier: o.supplier,
+    supplierId: o.supplierId,
+    date: fmtDate(o.createdAt),
+    items: o.items?.length || 0,
+    itemList: (o.items || []).map((i) => ({ name: i.medicineName, qty: i.orderedQty, ptr: i.ptr, scheme: i.scheme, amount: i.amount })),
+    total: o.totalMRP || o.totalAmount,
+    discount: o.discountAmt || 0,
+    gst: o.gstAmt || 0,
+    amount: o.grandTotal || o.totalAmount,
+    status,
+    rawStatus: o.status,
+    lastUpdate: fmtDate(o.updatedAt),
+    trackingSteps:
+      status === "Cancelled"
+        ? [{ label: "Cancelled", done: true, active: true, date: fmtDate(o.updatedAt) }]
+        : STATUS_STEPS.map((step, i) => ({
+            label: step,
+            done: i <= stepIdx,
+            active: i === stepIdx,
+            // Only real timestamps: created for step 0, last update for current step
+            date: i === 0 ? fmtDate(o.createdAt) : i === stepIdx ? fmtDate(o.updatedAt) : i < stepIdx ? "Done" : "Awaiting",
+          })),
+  };
+};
+
+export const getOrderTracking = asyncHandler(async (req, res) => {
+  const { orderId = "all" } = req.params;
+  const { status = "", page = 1, limit = 50 } = req.query;
   const PO = getPurchaseOrderModel(req.db);
 
-  // Get only live rates module orders
-  const orders = await PO.find({ source: "live_rates_module" })
-    .sort({ createdAt: -1 })
-    .lean();
-
-  const order =
-    orderId !== "all"
-      ? orders.find((o) => o.poNo === orderId || o._id.toString() === orderId)
-      : null;
-
-  const STATUS_STEPS = [
-    "Pending",
-    "Confirmed",
-    "Packed",
-    "In Transit",
-    "Out for Delivery",
-    "Delivered",
-  ];
-
-  const formatOrder = (o) => {
-    const stepIdx = STATUS_STEPS.indexOf(o.status);
-    return {
-      _id: o._id,
-      id: o.poNo,
-      supplier: o.supplier,
-      date: o.createdAt ? new Date(o.createdAt).toLocaleDateString("en-IN", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-      }) : 'N/A',
-      items: o.items?.length || 0,
-      total: o.totalMRP || o.totalAmount,
-      discount: o.discountAmt || 0,
-      amount: o.grandTotal || o.totalAmount,
-      status: o.status,
-      trackingSteps: STATUS_STEPS.map((step, i) => ({
-        label: step,
-        done: i <= stepIdx,
-        active: i === stepIdx,
-        date:
-          i <= stepIdx
-            ? new Date(
-                (o.createdAt?.getTime?.() || Date.now()) + i * 3600000,
-              ).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
-            : `Expected ${new Date(Date.now() + (stepIdx - i + 1) * 86400000).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}`,
-      })),
-    };
-  };
-
-  if (orderId !== "all" && order) {
-    return res
-      .status(200)
-      .json(new apiResponse(200, formatOrder(order), "Order tracking fetched"));
+  if (orderId !== "all") {
+    const or = [{ poNo: orderId }];
+    if (mongoose.isValidObjectId(orderId)) or.push({ _id: orderId });
+    const order = await PO.findOne({ source: "live_rates_module", $or: or }).lean();
+    if (!order) return res.status(404).json(new apiResponse(404, null, "Order not found"));
+    return res.status(200).json(new apiResponse(200, formatOrder(order), "Order tracking fetched"));
   }
 
-  return res.status(200).json(
-    new apiResponse(
-      200,
-      {
-        orders: orders.map(formatOrder),
-        total: orders.length,
-      },
-      "All orders fetched",
-    ),
-  );
+  const filter = { source: "live_rates_module" };
+  if (status) {
+    const raw = Object.entries(STATUS_ALIAS).filter(([, v]) => v === status).map(([k]) => k);
+    filter.status = { $in: raw.length ? raw : [status] };
+  }
+  const lim = Math.min(200, Number(limit) || 50);
+  const [orders, total] = await Promise.all([
+    PO.find(filter).sort({ createdAt: -1 }).skip((Number(page) - 1) * lim).limit(lim).lean(),
+    PO.countDocuments(filter),
+  ]);
+
+  return res.status(200).json(new apiResponse(200, { orders: orders.map(formatOrder), total }, "All orders fetched"));
 });
 
-// ── GET /api/franchise/live-rates/cart ──────────────────────────────────────
-// Returns current purchase cart (stored locally — no DB persistence needed for now)
+// ── GET /api/franchise/live-rates/purchase-cart ─────────────────────────────
+// Cart lives in the browser (localStorage). Endpoint kept for compatibility.
 export const getPurchaseCart = asyncHandler(async (req, res) => {
-  // Static fallback — cart is managed client-side in React state
-  // This endpoint can be extended for server-side cart persistence
-  return res
-    .status(200)
-    .json(new apiResponse(200, { items: [], total: 0 }, "Cart fetched"));
+  return res.status(200).json(new apiResponse(200, { items: [], total: 0 }, "Cart fetched"));
 });

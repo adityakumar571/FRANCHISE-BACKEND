@@ -7,6 +7,17 @@ import * as SupplierOrderController from '../controllers/SupplierOrderController
 import { verifySupplierJWT, checkSupplierStatus } from '../middleware/supplierAuth.middleware.js'
 import { verifyMainJWT, authorizeMainUserType } from '../middleware/authTypeMiddlewareMain.js'
 import { getMasters, getAllMasters, createMaster, updateMaster, deleteMaster } from '../controllers/SupplierMasterController.js'
+import multer from 'multer'
+
+// Excel upload (memory) — same template as Super Admin / Franchise
+const excelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (/\.(xlsx|xls|csv)$/i.test(file.originalname)) cb(null, true)
+    else cb(new Error('Only .xlsx, .xls or .csv files are allowed'), false)
+  },
+})
 
 const router = express.Router()
 
@@ -236,6 +247,9 @@ router.post('/orders/:id/dispatch', SupplierOrderController.dispatchOrder)
 router.get('/medicines', SupplierMedicineController.getMedicines)
 router.get('/medicines/categories', SupplierMedicineController.getCategories)
 router.get('/medicines/export', SupplierMedicineController.exportMedicines)
+// ✅ Static paths BEFORE '/medicines/:medicineId' so they are not shadowed
+router.post('/medicines/bulk-upload', excelUpload.single('file'), SupplierMedicineController.bulkUploadMedicines)
+router.put('/medicines/bulk-update', SupplierMedicineController.bulkUpdate)
 router.get('/medicines/:medicineId', SupplierMedicineController.getMedicineById)
 router.post('/medicines', medicineValidationRules, SupplierMedicineController.addMedicine)
 router.put('/medicines/:medicineId', medicineValidationRules, SupplierMedicineController.updateMedicine)
@@ -244,7 +258,6 @@ router.patch('/medicines/:medicineId/stock', [
 ], SupplierMedicineController.updateStock)
 router.patch('/medicines/:medicineId/toggle', SupplierMedicineController.toggleAvailability)
 router.delete('/medicines/:medicineId', SupplierMedicineController.deleteMedicine)
-router.put('/medicines/bulk-update', SupplierMedicineController.bulkUpdate)
 
 // ===== SUPER ADMIN ROUTES ONLY (Supplier Management) =====
 router.use('/admin', verifyMainJWT, authorizeMainUserType('Super Admin'))
@@ -261,10 +274,12 @@ router.post('/admin/:supplierId/quick-login', SupplierAuthController.quickLogin)
 router.post('/admin/create', supplierValidationRules, SupplierController.createSupplier)
 
 // Medicine management for suppliers (Super Admin only)
-router.get('/:supplierId', SupplierController.getSupplierById)
-router.post('/:supplierId/medicines', SupplierController.addMedicineToSupplier)
-router.put('/:supplierId/medicines/:medicineId', SupplierController.updateMedicine)
-router.delete('/:supplierId/medicines/:medicineId', SupplierController.deleteMedicine)
+// ✅ SECURITY: these were previously reachable WITHOUT any auth
+const superAdminOnly = [verifyMainJWT, authorizeMainUserType('Super Admin')]
+router.get('/:supplierId', ...superAdminOnly, SupplierController.getSupplierById)
+router.post('/:supplierId/medicines', ...superAdminOnly, SupplierController.addMedicineToSupplier)
+router.put('/:supplierId/medicines/:medicineId', ...superAdminOnly, SupplierController.updateMedicine)
+router.delete('/:supplierId/medicines/:medicineId', ...superAdminOnly, SupplierController.deleteMedicine)
 
 // Update supplier status
 router.patch('/admin/:id/status', SupplierController.updateSupplierStatus)

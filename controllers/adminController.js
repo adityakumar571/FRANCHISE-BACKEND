@@ -2,6 +2,7 @@ import { getUserModel } from "../models/tenant/user.model.js";
 import { apiResponse } from "../utils/apiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import bcrypt from "bcrypt";
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 
 // 🔹 Helper: Generate Password
@@ -95,9 +96,9 @@ export const getAdmins = asyncHandler(async (req, res) => {
 
   if (search) {
     query.$or = [
-      { name: { $regex: search, $options: "i" } },
-      { email: { $regex: search, $options: "i" } },
-      { phone: { $regex: search, $options: "i" } },
+      { name: { $regex: escapeRegex(search), $options: "i" } },
+      { email: { $regex: escapeRegex(search), $options: "i" } },
+      { phone: { $regex: escapeRegex(search), $options: "i" } },
     ];
   }
 

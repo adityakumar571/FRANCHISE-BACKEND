@@ -9,6 +9,7 @@ import { getPaymentModel } from '../../../models/tenant/franchise/Payment.model.
 import { getExpenseModel } from '../../../models/tenant/franchise/Expense.model.js';
 import { getOpeningBalanceModel } from '../../../models/tenant/franchise/OpeningBalance.model.js';
 import { getAccountMasterModel } from '../../../models/tenant/franchise/AccountMaster.model.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 // Helper: parse date range
 const dateRange = (from, to) => {
@@ -277,11 +278,11 @@ export const getReceipts = asyncHandler(async (req, res) => {
   // Build filters for both sources
   const saleFilter = { invoiceDate: range, status: { $ne: 'Cancelled' } };
   if (mode) saleFilter.paymentMode = mode;
-  if (search) saleFilter.$or = [{ invoiceNo: new RegExp(search, 'i') }, { customerName: new RegExp(search, 'i') }];
+  if (search) saleFilter.$or = [{ invoiceNo: new RegExp(escapeRegex(search), 'i') }, { customerName: new RegExp(escapeRegex(search), 'i') }];
 
   const receiptFilter = { receiptDate: range, status: { $ne: 'Cancelled' } };
   if (mode) receiptFilter.mode = mode;
-  if (search) receiptFilter.$or = [{ receiptNo: new RegExp(search, 'i') }, { particulars: new RegExp(search, 'i') }];
+  if (search) receiptFilter.$or = [{ receiptNo: new RegExp(escapeRegex(search), 'i') }, { particulars: new RegExp(escapeRegex(search), 'i') }];
 
   const [invoices, manualReceipts] = await Promise.all([
     SaleInvoice.find(saleFilter).sort({ invoiceDate: -1 }).lean(),
@@ -362,7 +363,7 @@ export const getPayments = asyncHandler(async (req, res) => {
   const Expense = getExpenseModel(req.db);
 
   const filter = { paymentDate: range, status: { $ne: 'Cancelled' } };
-  if (search) filter.$or = [{ paymentNo: new RegExp(search, 'i') }, { particulars: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ paymentNo: new RegExp(escapeRegex(search), 'i') }, { particulars: new RegExp(escapeRegex(search), 'i') }];
   if (mode)   filter.mode = mode;
 
   const skip = (Number(page) - 1) * Number(limit);
@@ -455,7 +456,7 @@ export const getExpenses = asyncHandler(async (req, res) => {
   const Expense = getExpenseModel(req.db);
 
   const filter = { expenseDate: range, status: { $ne: 'Cancelled' } };
-  if (search) filter.$or = [{ particulars: new RegExp(search, 'i') }, { vendor: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ particulars: new RegExp(escapeRegex(search), 'i') }, { vendor: new RegExp(escapeRegex(search), 'i') }];
   if (category) filter.category = category;
 
   const skip = (Number(page) - 1) * Number(limit);
@@ -563,7 +564,7 @@ export const getJournal = asyncHandler(async (req, res) => {
   const JournalEntry = getJournalEntryModel(req.db);
 
   const filter = { entryDate: range, status: 'Posted' };
-  if (search) filter.$or = [{ jvNo: new RegExp(search, 'i') }, { narration: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ jvNo: new RegExp(escapeRegex(search), 'i') }, { narration: new RegExp(escapeRegex(search), 'i') }];
 
   const skip = (Number(page) - 1) * Number(limit);
   const [entries, total] = await Promise.all([

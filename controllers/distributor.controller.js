@@ -1,6 +1,7 @@
 import Distributor from '../models/Distributor.model.js'
 import { asyncHandler } from '../utils/asyncHandler.js'
 import { apiResponse } from '../utils/apiResponse.js'
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 // ─────────────────────────────────────────────────────────────
 // POST /api/distributor/login
@@ -117,7 +118,7 @@ export const getAllDistributors = asyncHandler(async (req, res) => {
   const filter = {}
   if (isActive !== undefined) filter.isActive = isActive === 'true'
   if (search) {
-    const re = new RegExp(search.trim(), 'i')
+    const re = new RegExp(escapeRegex(search.trim()), 'i')
     filter.$or = [{ name: re }, { mobile: re }, { distributorCode: re }, { city: re }]
   }
 

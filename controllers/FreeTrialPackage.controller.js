@@ -21,6 +21,7 @@ import TenantSubscription from "../models/TenantSubscription.modal.js";
 import Tenant from "../models/tenant.model.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { apiResponse } from "../utils/apiResponse.js";
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 const isValidId = (id) => mongoose.Types.ObjectId.isValid(id);
 
@@ -84,7 +85,7 @@ export const getAllFreeTrialPackages = asyncHandler(async (req, res) => {
     }
 
     if (search.trim()) {
-        match.name = { $regex: search.trim(), $options: "i" };
+        match.name = { $regex: escapeRegex(search.trim()), $options: "i" };
     }
 
     const total = await FreeTrialPackage.countDocuments(match);

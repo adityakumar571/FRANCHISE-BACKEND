@@ -2,6 +2,7 @@
 import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
+import { franchiseAuth } from "./middleware/franchiseAuth.middleware.js";
 import session from "express-session";
 import { initializeFirebase } from "./config/firebase.js";
 import compression from "compression";
@@ -66,7 +67,7 @@ import superAdminDashboardRoutes from "./routes/superAdminDashboard.routes.js";
 /* ─────────────────────────────────────────── */
 const app = express();
 app.use(compression());
-app.use(express.json());
+app.use(express.json({ limit: "2mb" })); // 2mb: invoice signature (base64) in settings
 app.use(cookieParser());
 
 /* ── Session Middleware (for chunked uploads) ── */
@@ -261,6 +262,8 @@ import franchiseRackAssignmentRoutes from "./routes/tenant/franchise/rackAssignm
 // ❌ REMOVED: Tenant supplier routes (deleted - using global suppliers only)
 // import franchiseSupplierRoutesNew   from "./routes/tenant/franchise/supplierRoutes.js";
 
+// 🔐 Every /api/franchise/* route requires a valid login (except /login and supplier-portal routes)
+app.use("/api/franchise", franchiseAuth);
 app.use("/api/franchise/dashboard",   franchiseDashboardRoutes);
 app.use("/api/franchise/sales",       franchiseSalesRoutes);
 // app.use("/api/franchise/purchase",    franchisePurchaseRoutes); // ← Disabled: Using fullPurchaseRoutes instead
@@ -289,6 +292,17 @@ app.use("/api", (_req, res) => res.send("Franchise API working ✅"));
 /* ── Global Error Handler ── */
 app.use((err, req, res, next) => {
   console.error("Unhandled Error:", err?.message || err);
+  // Bad ObjectId (e.g. /medicines/list) or schema validation → client error, not 500
+  if (err?.name === "CastError") {
+    return res.status(400).json({ statusCode: 400, success: false, message: `Invalid ${err.path || "id"}: ${err.value}`, data: null });
+  }
+  if (err?.name === "ValidationError") {
+    const msg = Object.values(err.errors || {}).map(e => e.message).join(", ") || err.message;
+    return res.status(400).json({ statusCode: 400, success: false, message: msg, data: null });
+  }
+  if (err?.code === 11000) {
+    return res.status(409).json({ statusCode: 409, success: false, message: `Duplicate value: ${Object.keys(err.keyValue || {}).join(", ")}`, data: null });
+  }
   const status  = err?.statusCode || err?.status || 500;
   const message = err?.error?.description
     ? `Payment gateway error: ${err.error.description}`

@@ -2,6 +2,7 @@
 import { asyncHandler } from "../../../utils/asyncHandler.js";
 import { apiResponse } from "../../../utils/apiResponse.js";
 import mongoose from "mongoose";
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 // ── Inline Branch Schema (no separate model file needed)
 const BranchSchema = new mongoose.Schema(
@@ -44,10 +45,10 @@ export const getBranches = asyncHandler(async (req, res) => {
   const filter = {};
   if (search)
     filter.$or = [
-      { name: new RegExp(search, "i") },
-      { branchCode: new RegExp(search, "i") },
-      { city: new RegExp(search, "i") },
-      { manager: new RegExp(search, "i") },
+      { name: new RegExp(escapeRegex(search), "i") },
+      { branchCode: new RegExp(escapeRegex(search), "i") },
+      { city: new RegExp(escapeRegex(search), "i") },
+      { manager: new RegExp(escapeRegex(search), "i") },
     ];
   if (status === "Active") filter.isActive = true;
   if (status === "Inactive") filter.isActive = false;

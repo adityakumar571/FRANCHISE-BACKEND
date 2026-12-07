@@ -3,6 +3,7 @@ import { apiResponse } from "../utils/apiResponse.js";
 import MonthlyBill from "../models/MonthlyBill.model.js";
 import TenantSubscription from "../models/TenantSubscription.modal.js";
 import Tenant from "../models/tenant.model.js";
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 /* ═══════════════════════════════════════════════════════════════════
    HELPER: Build Bill Data (No Student Calculation)
@@ -230,8 +231,8 @@ export const getMonthlyBills = asyncHandler(async (req, res) => {
         pipeline.push({
             $match: {
                 $or: [
-                    { "tenantDetails.schoolName": { $regex: search.trim(), $options: "i" } },
-                    { invoiceNumber:               { $regex: search.trim(), $options: "i" } },
+                    { "tenantDetails.schoolName": { $regex: escapeRegex(search.trim()), $options: "i" } },
+                    { invoiceNumber:               { $regex: escapeRegex(search.trim()), $options: "i" } },
                 ],
             },
         });

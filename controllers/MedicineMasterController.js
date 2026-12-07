@@ -11,6 +11,7 @@ import { apiResponse } from "../utils/apiResponse.js";
 import { getMedicineModel } from "../models/tenant/franchise/Medicine.model.js";
 import xlsx from "xlsx";
 import mongoose from "mongoose";
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 // ── GET /api/superadmin/medicines?search=&page=&limit=&sortBy=&sortOrder=
 export const getGlobalMedicines = asyncHandler(async (req, res) => {
@@ -45,10 +46,10 @@ export const getGlobalMedicines = asyncHandler(async (req, res) => {
 
   if (search) {
     filter.$or = [
-      { name: new RegExp(search, "i") },
-      { genericName: new RegExp(search, "i") },
-      { company: new RegExp(search, "i") },
-      { brand_names: new RegExp(search, "i") },
+      { name: new RegExp(escapeRegex(search), "i") },
+      { genericName: new RegExp(escapeRegex(search), "i") },
+      { company: new RegExp(escapeRegex(search), "i") },
+      { brand_names: new RegExp(escapeRegex(search), "i") },
     ];
   }
 
@@ -324,9 +325,11 @@ export const bulkUploadFinalize = asyncHandler(async (req, res) => {
 
     // Parse Excel
     const workbook = xlsx.read(fullBuffer, { type: "buffer" });
-    const data = xlsx.utils.sheet_to_json(
-      workbook.Sheets[workbook.SheetNames[0]],
-    );
+    const { toSuperadminRow } = await import("../utils/excelParser.js");
+    // ✅ Accept franchise / supplier template headers too (same Excel everywhere)
+    const data = xlsx.utils
+      .sheet_to_json(workbook.Sheets[workbook.SheetNames[0]])
+      .map(toSuperadminRow);
 
     if (!data.length) {
       delete req.session.uploadChunks[fileName];
@@ -560,7 +563,8 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
     const worksheet = workbook.Sheets[sheetName];
 
     // Use stream-like reading for large files
-    const data = xlsx.utils.sheet_to_json(worksheet);
+    const { toSuperadminRow } = await import("../utils/excelParser.js");
+    const data = xlsx.utils.sheet_to_json(worksheet).map(toSuperadminRow);
 
     if (data.length === 0) {
       return res

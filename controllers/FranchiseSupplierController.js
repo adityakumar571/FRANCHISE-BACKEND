@@ -1,4 +1,5 @@
 import Supplier from '../models/Supplier.model.js'
+import { escapeRegex, pricingStages, computePricing } from '../utils/wholesalePricing.js'
 import { apiError } from '../utils/apiError.js'
 import { apiResponse } from '../utils/apiResponse.js'
 
@@ -69,9 +70,9 @@ class FranchiseSupplierController {
         pipeline.push({
           $match: {
             $or: [
-              { name: { $regex: search, $options: 'i' } },
-              { genericName: { $regex: search, $options: 'i' } },
-              { manufacturer: { $regex: search, $options: 'i' } }
+              { name: { $regex: escapeRegex(search), $options: 'i' } },
+              { genericName: { $regex: escapeRegex(search), $options: 'i' } },
+              { manufacturer: { $regex: escapeRegex(search), $options: 'i' } }
             ]
           }
         })
@@ -161,14 +162,17 @@ class FranchiseSupplierController {
               { 'medicines.isAvailable': true },
               {
                 $or: [
-                  { 'medicines.genericName': { $regex: medicineName, $options: 'i' } },
-                  { 'medicines.name': { $regex: medicineName, $options: 'i' } }
+                  { 'medicines.genericName': { $regex: escapeRegex(medicineName), $options: 'i' } },
+                  { 'medicines.name': { $regex: escapeRegex(medicineName), $options: 'i' } }
                 ]
               }
             ]
           }
         },
         
+        // Shared pricing (GST % per medicine, trade discount)
+        ...pricingStages('$medicines'),
+
         // Project required fields with supplier delivery time
         {
           $project: {
@@ -193,24 +197,12 @@ class FranchiseSupplierController {
               packSize: '$medicines.packSize',
               mrp: '$medicines.mrp',
               supplierPrice: '$medicines.supplierPrice',
-              discount: { 
-                $round: [
-                  { 
-                    $multiply: [
-                      { 
-                        $divide: [
-                          { $subtract: ['$medicines.mrp', '$medicines.supplierPrice'] },
-                          '$medicines.mrp'
-                        ]
-                      },
-                      100
-                    ]
-                  },
-                  2
-                ]
-              },
-              gst: { $round: [{ $multiply: ['$medicines.supplierPrice', 0.12] }, 2] }, // 12% GST
-              effectiveRate: { $round: [{ $multiply: ['$medicines.supplierPrice', 1.12] }, 2] }, // Price + GST
+              discount: '$pr.mrpDiscountPct',            // % below MRP (after trade discount)
+              tradeDiscount: '$pr.tradeDisc',
+              netRate: { $round: ['$pr.netRate', 2] },
+              gstPct: '$pr.gstPct',
+              gst: { $round: [{ $multiply: ['$pr.netRate', { $divide: ['$pr.gstPct', 100] }] }, 2] },
+              effectiveRate: '$pr.effectiveRate',         // landed cost incl. GST
               stock: '$medicines.stock',
               scheme: { $ifNull: ['$medicines.scheme', 'No Scheme'] },
               expiryDate: '$medicines.expiryDate',
@@ -380,7 +372,7 @@ class FranchiseSupplierController {
 
       // Apply filters
       if (search) {
-        const searchRegex = new RegExp(search, 'i')
+        const searchRegex = new RegExp(escapeRegex(search), 'i')
         medicines = medicines.filter(med => 
           searchRegex.test(med.name) || 
           searchRegex.test(med.genericName) || 
@@ -474,8 +466,8 @@ class FranchiseSupplierController {
               { 'medicines.isAvailable': true },
               {
                 $or: [
-                  { 'medicines.name': { $regex: query, $options: 'i' } },
-                  { 'medicines.genericName': { $regex: query, $options: 'i' } }
+                  { 'medicines.name': { $regex: escapeRegex(query), $options: 'i' } },
+                  { 'medicines.genericName': { $regex: escapeRegex(query), $options: 'i' } }
                 ]
               }
             ]

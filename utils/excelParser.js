@@ -1,262 +1,240 @@
 /**
- * Excel Parser - Parse and validate Excel files for bulk medicine upload
+ * Excel Parser — ONE parser for medicine Excel uploads across
+ * Super Admin, Franchise and Supplier portals.
+ *
+ * Accepts all column styles:
+ *   - Franchise style : "Medicine Name", "Generic Name", "Batch No", "Expiry Date"
+ *   - Superadmin style: "generic_name", "brand_names", "pack_size", "formulation"
+ *   - Supplier style  : "Supplier Price" / "PTR", "Scheme", "Discount", "Stock"
+ *
+ * Header matching is case / space / underscore / symbol insensitive.
  */
 
 import XLSX from "xlsx";
 import fs from "fs";
 
+/** "Medicine Name" / "medicine_name" / "GST%" → "medicinename" / "gst" */
+export const normalizeHeader = (h) => String(h || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
 /**
- * Parse Excel file and return array of medicine data
- * Expects columns: Medicine Name, Generic Name, Category, Medical System, Strength, MRP, GST%, Quantity, Batch No, Expiry Date, etc.
+ * Field → accepted (normalized) header aliases, in PRIORITY order.
+ * First alias that exists in the sheet wins.
  */
-export const parseExcelFile = (filePath) => {
+export const FIELD_ALIASES = {
+  name:          ["medicinename", "productname", "name", "medicine", "itemname"],
+  brand:         ["brand", "brandname", "brandnames"],
+  salt:          ["genericname", "salt", "composition", "generic", "activeingredient", "ingredient"],
+  category:      ["category", "subcategory", "dosageform", "type"],
+  formulation:   ["formulation", "form", "dosageform"],
+  medicalSystem: ["medicalsystem", "system", "pathy"],
+  strength:      ["strength", "dose", "dosage", "potency"],
+  company:       ["manufacturer", "company", "mfg", "maker", "pharma"],
+  packSize:      ["packsize", "pack", "packing"],
+  unit:          ["unit", "uom"],
+  mrp:           ["mrp", "mrpprice", "retailprice", "price"],
+  purchasePrice: ["purchaseprice", "ptr", "costprice", "pp", "rate"],
+  supplierPrice: ["supplierprice", "myprice", "sellingprice", "ptr", "rate", "purchaseprice", "costprice"],
+  gst:           ["gst", "gstpercent", "gstrate", "tax", "taxpercent"],
+  hsn:           ["hsn", "hsncode"],
+  reorderLevel:  ["reorderlevel", "minstock", "minimumstock", "reorderqty"],
+  quantity:      ["quantity", "qty", "stock", "openingstock"],
+  batchNo:       ["batchno", "batchnumber", "batch", "lotno"],
+  expiryDate:    ["expirydate", "expdate", "expiry", "validity"],
+  purchaseDate:  ["purchasedate", "receiveddate"],
+  barcode:       ["barcode", "ean", "upc", "sku"],
+  discount:      ["discount", "discountpercent", "tradediscount", "disc"],
+  scheme:        ["scheme", "offer"],
+  minOrderQty:   ["minorderquantity", "minorderqty", "moq"],
+  description:   ["description", "notes", "indicationssymptoms"],
+  medicineId:    ["medicineid"],
+};
+
+const NUMERIC_FIELDS = ["mrp", "purchasePrice", "supplierPrice", "gst", "quantity", "reorderLevel", "discount", "minOrderQty"];
+const DATE_FIELDS = ["expiryDate", "purchaseDate"];
+
+/** Column template shared by all three portals (frontend downloads the same headers) */
+export const UNIFIED_TEMPLATE_HEADERS = [
+  "Medicine Name", "Generic Name", "Brand", "Manufacturer", "Category", "Medical System",
+  "Strength", "Pack Size", "MRP", "PTR", "GST%", "HSN", "Discount", "Scheme",
+  "Quantity", "Batch No", "Expiry Date", "Min Stock",
+];
+
+/** Read workbook from a file path OR a Buffer (multer memoryStorage) */
+export const parseExcelFile = (fileOrBuffer) => {
   try {
-    // Read file
-    const buffer = fs.readFileSync(filePath);
-
-    // Parse workbook
-    const workbook = XLSX.read(buffer, { type: "buffer" });
-
-    // Get first sheet
+    const buffer = Buffer.isBuffer(fileOrBuffer) ? fileOrBuffer : fs.readFileSync(fileOrBuffer);
+    const workbook = XLSX.read(buffer, { type: "buffer", cellDates: true });
     const sheetName = workbook.SheetNames[0];
-    if (!sheetName) {
-      throw new Error("No sheets found in Excel file");
-    }
+    if (!sheetName) throw new Error("No sheets found in Excel file");
 
-    const sheet = workbook.Sheets[sheetName];
-
-    // Convert to JSON with header row
-    const medicines = XLSX.utils.sheet_to_json(sheet, {
-      header: 0, // Use first row as header
-      defval: "", // Default value for empty cells
-    });
-
-    if (!medicines || medicines.length === 0) {
-      throw new Error("No data found in Excel file");
-    }
-
-    return medicines;
+    const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: "", raw: true });
+    // Drop fully-empty rows
+    const cleaned = rows.filter((r) => Object.values(r).some((v) => String(v ?? "").trim() !== ""));
+    if (!cleaned.length) throw new Error("No data found in Excel file");
+    return cleaned;
   } catch (error) {
     console.error("Excel parsing error:", error);
     throw new Error(`Failed to parse Excel file: ${error.message}`);
   }
 };
 
-/**
- * Map Excel columns to medicine fields
- * Handles various column name formats
- */
+/** Map sheet headers → our field names */
 export const mapColumnsToFields = (headers) => {
-  const columnMap = {};
-
-  const fieldMappings = {
-    name: [
-      "medicine name",
-      "medicine_name",
-      "name",
-      "medicinename",
-      "product name",
-    ],
-    salt: [
-      "generic name",
-      "generic_name",
-      "salt",
-      "ingredient",
-      "active ingredient",
-    ],
-    brand: ["brand", "brand name", "brand_name", "manufacturer"],
-    genericName: ["generic name", "generic_name", "salt", "ingredient"],
-    category: ["category", "formulation", "type", "form"],
-    medicalSystem: ["medical system", "medical_system", "system", "pathy"],
-    strength: ["strength", "dose", "dosage", "potency"],
-    formulation: ["formulation", "form", "type", "category"],
-    company: ["company", "manufacturer", "maker", "pharma"],
-    packSize: ["pack size", "pack_size", "packing", "unit"],
-    mrp: ["mrp", "price", "retail price", "mrp_price", "retail_price"],
-    purchasePrice: [
-      "purchase price",
-      "purchase_price",
-      "cost price",
-      "cost_price",
-      "pp",
-    ],
-    gst: ["gst", "gst%", "tax", "tax_percent", "gst_percent"],
-    reorderLevel: ["reorder level", "reorder_level", "min stock", "min_stock"],
-    quantity: ["quantity", "qty", "stock", "opening stock"],
-    batchNo: ["batch no", "batch_no", "batch number", "batch", "lot no"],
-    expiryDate: [
-      "expiry date",
-      "expiry_date",
-      "exp date",
-      "exp_date",
-      "validity",
-    ],
-    purchaseDate: [
-      "purchase date",
-      "purchase_date",
-      "received date",
-      "received_date",
-    ],
-    barcode: ["barcode", "ean", "upc", "sku"],
-  };
-
-  // Find matching header for each field
-  Object.keys(fieldMappings).forEach((field) => {
-    const possibleNames = fieldMappings[field];
-
-    // Find first header that matches (case-insensitive)
-    const foundHeader = headers.find((h) =>
-      possibleNames.some(
-        (name) => String(h).toLowerCase().trim() === name.toLowerCase().trim(),
-      ),
-    );
-
-    if (foundHeader) {
-      columnMap[field] = foundHeader;
-    }
+  const normToHeader = {};
+  headers.forEach((h) => {
+    const n = normalizeHeader(h);
+    if (n && !(n in normToHeader)) normToHeader[n] = h;
   });
 
+  const columnMap = {};
+  Object.entries(FIELD_ALIASES).forEach(([field, aliases]) => {
+    const hit = aliases.find((a) => a in normToHeader);
+    if (hit) columnMap[field] = normToHeader[hit];
+  });
   return columnMap;
 };
 
-/**
- * Normalize row data using column mapping
- */
+/** Accepts Date, Excel serial, YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, MM/YY, MM/YYYY */
+export const parseFlexibleDate = (value) => {
+  if (value === undefined || value === null || value === "") return "";
+  if (value instanceof Date && !isNaN(value)) return value.toISOString().split("T")[0];
+
+  const v = String(value).trim();
+  if (/^\d+(\.\d+)?$/.test(v)) {
+    const serial = Number(v);
+    if (serial > 20000 && serial < 80000) {
+      return new Date(Math.round((serial - 25569) * 86400 * 1000)).toISOString().split("T")[0];
+    }
+  }
+  let m = v.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  m = v.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/); // DD-MM-YYYY (Indian)
+  if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  m = v.match(/^(\d{1,2})[-/.](\d{2}|\d{4})$/); // MM/YY → last day of month
+  if (m) {
+    const month = parseInt(m[1], 10);
+    const year = m[2].length === 2 ? 2000 + parseInt(m[2], 10) : parseInt(m[2], 10);
+    if (month >= 1 && month <= 12) {
+      const last = new Date(Date.UTC(year, month, 0));
+      return last.toISOString().split("T")[0];
+    }
+  }
+  const d = new Date(v);
+  return isNaN(d) ? v : d.toISOString().split("T")[0];
+};
+
+const toNumberString = (v) => {
+  const s = String(v).replace(/[₹,%\s]/g, "");
+  return s === "" ? "" : s;
+};
+
+/** Normalize one row and apply cross-portal fallbacks */
 export const normalizeRowData = (row, columnMap) => {
-  const normalized = {};
-
-  Object.keys(columnMap).forEach((field) => {
-    const excelColumn = columnMap[field];
-    let value = row[excelColumn];
-
-    // Handle empty values
-    if (value === undefined || value === null || value === "") {
-      normalized[field] = "";
-      return;
-    }
-
-    // Convert to string and trim
-    value = String(value).trim();
-
-    // Parse numeric fields
-    if (
-      ["mrp", "purchasePrice", "gst", "quantity", "reorderLevel"].includes(
-        field,
-      )
-    ) {
-      normalized[field] = value;
-    }
-    // Parse date fields
-    else if (["expiryDate", "purchaseDate"].includes(field)) {
-      // Try to parse Excel date format
-      if (!isNaN(value)) {
-        // Excel stores dates as numbers (serial dates)
-        const excelDate = new Date((value - 25569) * 86400 * 1000);
-        normalized[field] = excelDate.toISOString().split("T")[0];
-      } else {
-        normalized[field] = value;
-      }
-    }
-    // Regular string fields
-    else {
-      normalized[field] = value;
+  const out = {};
+  Object.entries(columnMap).forEach(([field, col]) => {
+    const raw = row[col];
+    if (raw === undefined || raw === null || String(raw).trim() === "") {
+      out[field] = "";
+    } else if (NUMERIC_FIELDS.includes(field)) {
+      out[field] = toNumberString(raw);
+    } else if (DATE_FIELDS.includes(field)) {
+      out[field] = parseFlexibleDate(raw);
+    } else {
+      out[field] = String(raw).trim();
     }
   });
 
-  return normalized;
+  // brand_names "A,B,C" → first brand
+  if (out.brand && out.brand.includes(",")) out.brand = out.brand.split(",")[0].trim();
+
+  // Cross-portal fallbacks so the SAME sheet works everywhere
+  out.name = out.name || out.brand || out.salt || "";
+  out.salt = out.salt || out.name || "";
+  out.genericName = out.salt;
+  out.category = out.category || out.formulation || "Other";
+  out.formulation = out.formulation || "";
+  out.medicalSystem = out.medicalSystem || "Allopathy";
+  out.purchasePrice = out.purchasePrice || "";
+  out.supplierPrice = out.supplierPrice || out.purchasePrice || "";
+  return out;
 };
 
-/**
- * Validate Excel file
- */
+/** Basic upload validation for multer file objects */
 export const validateExcelFile = (file) => {
   const errors = [];
-
-  // Check file exists
-  if (!file) {
-    errors.push("No file provided");
-    return { valid: false, errors };
-  }
-
-  // Check file size (max 5MB)
-  if (file.size > 5 * 1024 * 1024) {
-    errors.push("File size exceeds 5MB limit");
-  }
-
-  // Check file type
-  const allowedMimes = [
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.ms-excel",
-    "text/csv",
-    "application/vnd.ms-excel",
-  ];
-
-  if (!allowedMimes.includes(file.mimetype)) {
-    errors.push(
-      `Invalid file type: ${file.mimetype}. Only .xlsx, .xls, .csv allowed`,
-    );
-  }
-
-  return {
-    valid: errors.length === 0,
-    errors,
-  };
+  if (!file) return { valid: false, errors: ["No file provided"] };
+  if (file.size > 5 * 1024 * 1024) errors.push("File size exceeds 5MB limit");
+  const okExt = /\.(xlsx|xls|csv)$/i.test(file.originalname || "");
+  if (!okExt) errors.push("Only .xlsx, .xls, .csv allowed");
+  return { valid: errors.length === 0, errors };
 };
 
 /**
- * Parse Excel with validation and error handling
+ * Parse + validate.
+ * @param {string|Buffer} fileOrBuffer
+ * @param {{ maxRows?: number, requirePrice?: 'mrp'|'supplierPrice'|'both' }} options
  */
-export const parseAndValidateExcel = (filePath) => {
+export const parseAndValidateExcel = (fileOrBuffer, options = {}) => {
+  const { maxRows = 1000, requirePrice = "mrp" } = options;
   try {
-    // Parse file
-    const medicines = parseExcelFile(filePath);
-
-    // Validate row count
-    if (medicines.length === 0) {
-      throw new Error("Excel file is empty");
+    const rows = parseExcelFile(fileOrBuffer);
+    if (rows.length > maxRows) {
+      throw new Error(`Maximum ${maxRows} medicines per upload. Current count: ${rows.length}`);
     }
 
-    if (medicines.length > 1000) {
-      throw new Error(
-        "Maximum 1000 medicines per upload. Current count: " + medicines.length,
-      );
-    }
-
-    // Get headers from first row
-    const headers = Object.keys(medicines[0]);
-
-    // Map columns
+    const headers = Object.keys(rows[0]);
     const columnMap = mapColumnsToFields(headers);
 
-    // Check for required columns
-    const requiredFields = ["name", "salt", "category", "medicalSystem", "mrp"];
-    const missingFields = requiredFields.filter((field) => !columnMap[field]);
-
-    if (missingFields.length > 0) {
-      throw new Error(
-        `Missing required columns: ${missingFields.join(", ")}. ` +
-          `Available columns: ${headers.join(", ")}`,
-      );
+    const missing = [];
+    if (!columnMap.name && !columnMap.salt && !columnMap.brand) missing.push("Medicine Name / Generic Name");
+    if ((requirePrice === "mrp" || requirePrice === "both") && !columnMap.mrp) missing.push("MRP");
+    if ((requirePrice === "supplierPrice" || requirePrice === "both") && !columnMap.supplierPrice) {
+      missing.push("PTR / Supplier Price");
+    }
+    if (missing.length) {
+      throw new Error(`Missing required columns: ${missing.join(", ")}. Found columns: ${headers.join(", ")}`);
     }
 
-    // Normalize all rows
-    const normalizedMedicines = medicines.map((row) =>
-      normalizeRowData(row, columnMap),
-    );
-
-    return {
-      success: true,
-      medicines: normalizedMedicines,
-      count: normalizedMedicines.length,
-      columns: columnMap,
-    };
+    const medicines = rows.map((r) => normalizeRowData(r, columnMap));
+    return { success: true, medicines, count: medicines.length, columns: columnMap };
   } catch (error) {
     console.error("Excel parse and validate error:", error);
-    return {
-      success: false,
-      error: error.message,
-      medicines: [],
-      count: 0,
-    };
+    return { success: false, error: error.message, medicines: [], count: 0 };
   }
+};
+
+/**
+ * Super Admin importer expects snake_case keys (generic_name, brand_names, pack_size…).
+ * This converts ANY supported header style to that shape so the same Excel
+ * (franchise / supplier template) can be uploaded in Super Admin too.
+ * Existing snake_case values are kept as-is.
+ */
+export const toSuperadminRow = (row) => {
+  const byNorm = {};
+  Object.keys(row).forEach((k) => { byNorm[normalizeHeader(k)] = row[k]; });
+  const pick = (field) => {
+    for (const a of FIELD_ALIASES[field] || []) {
+      const v = byNorm[a];
+      if (v !== undefined && String(v).trim() !== "") return String(v).trim();
+    }
+    return undefined;
+  };
+  const str = (v) => (v === undefined || v === null ? undefined : String(v).trim());
+
+  const out = { ...row };
+  const name = pick("name");
+  const salt = pick("salt");
+  const brand = pick("brand");
+  out.generic_name  = str(row.generic_name)  || salt || name;
+  out.brand_names   = str(row.brand_names)   || brand || (name && name !== out.generic_name ? name : undefined);
+  out.manufacturer  = str(row.manufacturer)  || pick("company");
+  out.medical_system = str(row.medical_system) || pick("medicalSystem");
+  out.formulation   = str(row.formulation)   || pick("formulation");
+  out.sub_category  = str(row.sub_category)  || pick("category");
+  out.strength      = str(row.strength)      || pick("strength");
+  out.pack_size     = str(row.pack_size)     || pick("packSize");
+  out.medicine_id   = str(row.medicine_id)   || pick("medicineId");
+  const mrp = row.mrp ?? pick("mrp");
+  out.mrp = mrp === undefined ? undefined : String(mrp).replace(/[₹,\s]/g, "");
+  return out;
 };

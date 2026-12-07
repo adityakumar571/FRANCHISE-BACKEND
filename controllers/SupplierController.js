@@ -2,6 +2,7 @@ import Supplier from '../models/Supplier.model.js'
 import { validationResult } from 'express-validator'
 import { apiError } from '../utils/apiError.js'
 import { apiResponse } from '../utils/apiResponse.js'
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 class SupplierController {
   // Get all suppliers with pagination and filters (for Super Admin)
@@ -22,10 +23,10 @@ class SupplierController {
       
       if (search) {
         query.$or = [
-          { companyName: { $regex: search, $options: 'i' } },
-          { contactPerson: { $regex: search, $options: 'i' } },
-          { email: { $regex: search, $options: 'i' } },
-          { phone: { $regex: search, $options: 'i' } }
+          { companyName: { $regex: escapeRegex(search), $options: 'i' } },
+          { contactPerson: { $regex: escapeRegex(search), $options: 'i' } },
+          { email: { $regex: escapeRegex(search), $options: 'i' } },
+          { phone: { $regex: escapeRegex(search), $options: 'i' } }
         ]
       }
       

@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import SubscriptionPlan from "../models/subscription.modal.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { apiResponse } from "../utils/apiResponse.js";
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 export const createPlan = asyncHandler(async (req, res) => {
     const {
@@ -74,7 +75,7 @@ export const getAllPlans = asyncHandler(async (req, res) => {
     if (search) {
         pipeline.push({
             $match: {
-                name: { $regex: new RegExp(search.trim(), "i") },
+                name: { $regex: new RegExp(escapeRegex(search.trim()), "i") },
             },
         });
     }

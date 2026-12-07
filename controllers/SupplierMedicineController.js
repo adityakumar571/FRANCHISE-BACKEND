@@ -28,7 +28,7 @@ class SupplierMedicineController {
 
       // Apply filters
       if (search) {
-        const searchRegex = new RegExp(search, 'i')
+        const searchRegex = new RegExp(String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
         medicines = medicines.filter(med => 
           searchRegex.test(med.name) || 
           searchRegex.test(med.genericName) || 
@@ -167,6 +167,9 @@ class SupplierMedicineController {
         batchNumber: req.body.batchNumber,
         discount: req.body.discount || 0,
         minStock: req.body.minStock || 10,
+        gstPercent: req.body.gstPercent !== undefined && req.body.gstPercent !== '' ? Number(req.body.gstPercent) : 12,
+        hsnCode: req.body.hsnCode || req.body.hsn,
+        formulation: req.body.formulation,
         addedAt: new Date(),
         updatedAt: new Date()
       }
@@ -248,6 +251,9 @@ class SupplierMedicineController {
         batchNumber: req.body.batchNumber,
         discount: req.body.discount !== undefined ? req.body.discount : medicine.discount,
         minStock: req.body.minStock,
+        gstPercent: req.body.gstPercent !== undefined && req.body.gstPercent !== '' ? Number(req.body.gstPercent) : undefined,
+        hsnCode: req.body.hsnCode || req.body.hsn,
+        formulation: req.body.formulation,
       }
 
       // Update medicine fields (exclude undefined values)
@@ -404,6 +410,137 @@ class SupplierMedicineController {
     } catch (error) {
       console.error('Bulk update error:', error)
       return apiError(res, 500, false, 'Failed to update medicines', error.message)
+    }
+  }
+
+  // ── Bulk upload medicines from Excel (same template as Super Admin / Franchise) ──
+  // POST /api/suppliers/medicines/bulk-upload   (multipart: file, mode=update|add_stock, preview=true)
+  async bulkUploadMedicines(req, res) {
+    try {
+      if (!req.file) return apiError(res, 400, false, 'Excel file is required')
+
+      const { parseAndValidateExcel } = await import('../utils/excelParser.js')
+      const parsed = parseAndValidateExcel(req.file.buffer || req.file.path, { maxRows: 5000, requirePrice: 'both' })
+      if (!parsed.success) return apiError(res, 400, false, parsed.error)
+
+      // Preview only — return first rows, no DB write
+      if (String(req.body.preview) === 'true') {
+        return res.status(200).json(new apiResponse(200, {
+          total: parsed.count,
+          preview: parsed.medicines.slice(0, 10),
+          columns: Object.entries(parsed.columns).map(([field, excelColumn]) => ({ field, excelColumn })),
+        }, 'Excel preview generated'))
+      }
+
+      const supplier = await Supplier.findById(req.supplier._id)
+      if (!supplier) return apiError(res, 404, false, 'Supplier not found')
+
+      const mode = req.body.mode === 'add_stock' ? 'add_stock' : 'update'
+      const validCategories = ['Tablet', 'Capsule', 'Syrup', 'Injection', 'Drops', 'Cream', 'Ointment', 'Powder', 'Suspension', 'Gel', 'Lotion', 'Spray', 'Inhaler', 'Other']
+      const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+      const toCategory = (...cands) => {
+        for (const c of cands) {
+          if (!c) continue
+          const hit = validCategories.find(v => norm(v) === norm(c) || norm(c).startsWith(norm(v)))
+          if (hit) return hit
+        }
+        return 'Other'
+      }
+
+      // Index existing medicines by name+strength+packSize
+      const keyOf = (m) => `${norm(m.name)}|${norm(m.strength)}|${norm(m.packSize)}`
+      const existing = new Map()
+      supplier.medicines.forEach(m => existing.set(keyOf(m), m))
+
+      const result = { summary: { total: parsed.count, created: 0, updated: 0, failed: 0 }, created: [], updated: [], failed: [] }
+      const touched = []
+
+      parsed.medicines.forEach((row, i) => {
+        const rowNo = i + 2
+        const mrp = parseFloat(row.mrp)
+        const price = parseFloat(row.supplierPrice)
+        const stock = parseInt(row.quantity || '0', 10)
+        const gst = row.gst === '' || row.gst === undefined ? 12 : parseFloat(row.gst)
+        const discount = row.discount === '' || row.discount === undefined ? 0 : parseFloat(row.discount)
+
+        const errs = []
+        if (!row.name) errs.push('Medicine name / generic name missing')
+        if (!(mrp > 0)) errs.push('MRP must be > 0')
+        if (!(price > 0)) errs.push('PTR / Supplier price must be > 0')
+        if (mrp > 0 && price > mrp) errs.push('PTR cannot be more than MRP')
+        if (isNaN(stock) || stock < 0) errs.push('Quantity must be 0 or more')
+        if (isNaN(gst) || gst < 0 || gst > 28) errs.push('GST% must be 0–28')
+        if (isNaN(discount) || discount < 0 || discount > 100) errs.push('Discount must be 0–100')
+        let expiry
+        if (row.expiryDate) {
+          expiry = new Date(row.expiryDate)
+          if (isNaN(expiry)) errs.push('Invalid expiry date (use YYYY-MM-DD or MM/YY)')
+        }
+        if (errs.length) {
+          result.failed.push({ row: rowNo, name: row.name || '—', reason: errs.join('; ') })
+          result.summary.failed++
+          return
+        }
+
+        const data = {
+          name: row.name,
+          genericName: row.salt || row.name,
+          brand: row.brand || undefined,
+          manufacturer: row.company || undefined,
+          category: toCategory(row.formulation, row.category),
+          formulation: row.formulation || undefined,
+          medical_system: row.medicalSystem || 'Allopathy',
+          strength: row.strength || undefined,
+          packSize: row.packSize || undefined,
+          mrp,
+          supplierPrice: price,
+          gstPercent: gst,
+          hsnCode: row.hsn || undefined,
+          discount,
+          scheme: row.scheme || undefined,
+          batchNumber: row.batchNo || undefined,
+          expiryDate: expiry,
+          minStock: row.reorderLevel ? parseInt(row.reorderLevel, 10) : undefined,
+          minOrderQuantity: row.minOrderQty ? parseInt(row.minOrderQty, 10) : undefined,
+          medicine_id: row.medicineId || undefined,
+          description: row.description || undefined,
+        }
+        Object.keys(data).forEach(k => data[k] === undefined && delete data[k])
+
+        const key = keyOf(data)
+        const found = existing.get(key)
+        if (found) {
+          const prevStock = found.stock || 0
+          Object.assign(found, data)
+          found.stock = mode === 'add_stock' ? prevStock + stock : stock
+          found.updatedAt = new Date()
+          result.updated.push({ row: rowNo, name: found.name, stock: found.stock })
+          result.summary.updated++
+          touched.push(found)
+        } else {
+          supplier.medicines.push({ ...data, stock, isAvailable: true, addedAt: new Date(), updatedAt: new Date() })
+          const added = supplier.medicines[supplier.medicines.length - 1]
+          existing.set(key, added)
+          result.created.push({ row: rowNo, name: added.name, stock })
+          result.summary.created++
+          touched.push(added)
+        }
+      })
+
+      if (touched.length) await supplier.save()
+
+      // Background sync of changed rows only (Live Rates reads global data directly)
+      ;(async () => {
+        for (const med of touched) {
+          try { await syncMedicineToAllFranchises(supplier, med) } catch (e) { console.error('[BULK SYNC]', e.message) }
+        }
+      })()
+
+      return res.status(200).json(new apiResponse(200, result,
+        `Upload done: ${result.summary.created} added, ${result.summary.updated} updated, ${result.summary.failed} failed`))
+    } catch (error) {
+      console.error('Supplier bulk upload error:', error)
+      return apiError(res, 500, false, 'Bulk upload failed', error.message)
     }
   }
 

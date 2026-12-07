@@ -2,6 +2,7 @@ import FAQ from "../models/FAQ.model.js";
 import { apiResponse } from "../utils/apiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import mongoose from "mongoose";
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 /* ─── Create FAQ ─── */
 export const createFAQ = asyncHandler(async (req, res) => {
@@ -39,7 +40,7 @@ export const getAllFAQs = asyncHandler(async (req, res) => {
   if (category)               match.category = { $regex: new RegExp(`^${category.trim()}$`, "i") };
 
   if (search) {
-    const regex = new RegExp(search.trim(), "i");
+    const regex = new RegExp(escapeRegex(search.trim()), "i");
     match.$or = [
       { question: { $regex: regex } },
       { answer:   { $regex: regex } },

@@ -1,6 +1,7 @@
 import ContactInquiry from "../models/ContactInquiry.model.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { apiResponse } from "../utils/apiResponse.js";
+import { escapeRegex } from '../utils/wholesalePricing.js';
 
 // =====================================================
 // CREATE CONTACT INQUIRY  (Public — no auth required)
@@ -65,9 +66,9 @@ const getAllContactInquiries = asyncHandler(async (req, res) => {
 
     if (search) {
         filter.$or = [
-            { name:    { $regex: search.trim(), $options: "i" } },
-            { email:   { $regex: search.trim(), $options: "i" } },
-            { message: { $regex: search.trim(), $options: "i" } },
+            { name:    { $regex: escapeRegex(search.trim()), $options: "i" } },
+            { email:   { $regex: escapeRegex(search.trim()), $options: "i" } },
+            { message: { $regex: escapeRegex(search.trim()), $options: "i" } },
         ];
     }
 

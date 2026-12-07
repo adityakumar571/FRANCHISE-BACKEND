@@ -10,6 +10,7 @@ import { getFranchiseAuditLogModel } from '../../../models/tenant/franchise/Fran
 import { getNotificationModel } from '../../../models/tenant/Notification.model.js';
 import { getRackModel } from '../../../models/tenant/franchise/Rack.model.js';
 import { getMedicineModel } from '../../../models/tenant/franchise/Medicine.model.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 // ════ STAFF ════════════════════════════════════════════════════════════════════
 
@@ -17,7 +18,7 @@ export const getStaff = asyncHandler(async (req, res) => {
   const { search = '', dept = '', status = '', page = 1, limit = 20 } = req.query;
   const Staff = getFranchiseStaffModel(req.db);
   const filter = {};
-  if (search) filter.$or = [{ name: new RegExp(search, 'i') }, { staffId: new RegExp(search, 'i') }, { role: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ name: new RegExp(escapeRegex(search), 'i') }, { staffId: new RegExp(escapeRegex(search), 'i') }, { role: new RegExp(escapeRegex(search), 'i') }];
   if (dept) filter.department = new RegExp(dept, 'i');
   if (status === 'Active') filter.isActive = true;
   if (status === 'Inactive') filter.isActive = false;
@@ -191,7 +192,7 @@ export const getAuditLogs = asyncHandler(async (req, res) => {
   const filter = {};
   if (action) filter.action = action;
   if (module) filter.module = new RegExp(module, 'i');
-  if (search) filter.$or = [{ description: new RegExp(search, 'i') }, { userName: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ description: new RegExp(escapeRegex(search), 'i') }, { userName: new RegExp(escapeRegex(search), 'i') }];
   if (from || to) {
     filter.createdAt = {};
     if (from) { const s = new Date(from); s.setHours(0, 0, 0, 0); filter.createdAt.$gte = s; }
@@ -238,11 +239,20 @@ export const getSettings = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, settings, 'Settings fetched'));
 });
 
+const GSTIN_RX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+
 export const updateBusinessProfile = asyncHandler(async (req, res) => {
   const Settings = getFranchiseSettingsModel(req.db);
+  const body = { ...req.body };
+  if (body.gstin !== undefined) {
+    body.gstin = String(body.gstin || '').toUpperCase().replace(/\s/g, '');
+    if (body.gstin && !GSTIN_RX.test(body.gstin)) {
+      return res.status(400).json(new apiResponse(400, null, 'Invalid GSTIN format (e.g. 27ABCDE1234F1Z5)'));
+    }
+  }
   const s = await Settings.findOneAndUpdate(
     { tenantId: req.tenant._id },
-    { $set: { businessProfile: req.body } },
+    { $set: { businessProfile: body } },
     { new: true, upsert: true }
   );
   return res.status(200).json(new apiResponse(200, s.businessProfile, 'Business profile updated'));
@@ -261,21 +271,53 @@ export const updateNotificationPreferences = asyncHandler(async (req, res) => {
 export const changePassword = asyncHandler(async (req, res) => {
   const { currentPwd, newPwd } = req.body;
   if (!currentPwd || !newPwd) return res.status(400).json(new apiResponse(400, null, 'Both passwords required'));
+  if (String(newPwd).length < 6) return res.status(400).json(new apiResponse(400, null, 'New password must be at least 6 characters'));
+  if (currentPwd === newPwd) return res.status(400).json(new apiResponse(400, null, 'New password must be different'));
+  if (!req.user?._id) return res.status(401).json(new apiResponse(401, null, 'Please login again'));
   const { getUserModel } = await import('../../../models/tenant/user.model.js');
   const User = getUserModel(req.db);
-  // In this system passwords are stored as plain text (legacy pattern)
-  const user = await User.findOne({ password: currentPwd });
-  if (!user) return res.status(401).json(new apiResponse(401, null, 'Current password incorrect'));
-  user.password = newPwd;
+  // Only the logged-in user's own password can be changed (passwords are bcrypt-hashed)
+  const user = await User.findById(req.user._id);
+  if (!user) return res.status(404).json(new apiResponse(404, null, 'User not found'));
+  const ok = await user.comparePassword(currentPwd);
+  if (!ok) return res.status(400).json(new apiResponse(400, null, 'Current password incorrect'));
+  user.password = newPwd; // hashed by pre-save hook
   await user.save();
   return res.status(200).json(new apiResponse(200, null, 'Password changed successfully'));
 });
 
+const PRINTING_KEYS = [
+  'invoiceHeader', 'invoiceFooter', 'paperSize', 'invoiceTemplate', 'signature', 'signatoryName', 'showSignature',
+  'termsAndConditions', 'accentColor', 'showLogo', 'showGSTIN', 'showDrugLicense', 'autoPrint',
+];
+
 export const updatePrintingSettings = asyncHandler(async (req, res) => {
   const Settings = getFranchiseSettingsModel(req.db);
+  const body = req.body || {};
+  const $set = {};
+  for (const k of PRINTING_KEYS) if (body[k] !== undefined) $set[`printing.${k}`] = body[k];
+  if (Array.isArray(body.termsAndConditions)) {
+    $set['printing.termsAndConditions'] = body.termsAndConditions.map(t => String(t).trim()).filter(Boolean).slice(0, 10);
+  }
+  // signature = Cloudinary URL from /api/upload/uploadImage ('' removes it)
+  if ($set['printing.signature']) {
+    const sig = String($set['printing.signature']);
+    if (!/^https:\/\/\S+$/.test(sig) && !/^data:image\/(png|jpe?g|webp);base64,/.test(sig)) {
+      return res.status(400).json(new apiResponse(400, null, 'Invalid signature image URL'));
+    }
+    if (sig.length > 1_500_000) return res.status(400).json(new apiResponse(400, null, 'Signature image too large'));
+  }
+  if ($set['printing.paperSize'] && !['A4', 'A5', 'Thermal 80mm', 'Thermal 58mm'].includes($set['printing.paperSize'])) {
+    return res.status(400).json(new apiResponse(400, null, 'Invalid paper size'));
+  }
+  if ($set['printing.invoiceTemplate'] && !['classic', 'modern', 'compact', 'thermal'].includes($set['printing.invoiceTemplate'])) {
+    return res.status(400).json(new apiResponse(400, null, 'Invalid invoice template'));
+  }
+  // if an old doc has `printing: null`, dotted $set would fail → initialise it first
+  await Settings.updateOne({ tenantId: req.tenant._id, printing: null }, { $set: { printing: {} } });
   const s = await Settings.findOneAndUpdate(
     { tenantId: req.tenant._id },
-    { $set: { printing: req.body } },
+    { $set },
     { new: true, upsert: true }
   );
   return res.status(200).json(new apiResponse(200, s.printing, 'Printing settings updated'));
@@ -297,7 +339,7 @@ export const getSupportTickets = asyncHandler(async (req, res) => {
   const { search = '', page = 1, limit = 20 } = req.query;
   const Ticket = getSupportTicketModel(req.db);
   const filter = {};
-  if (search) filter.$or = [{ subject: new RegExp(search, 'i') }, { ticketId: new RegExp(search, 'i') }];
+  if (search) filter.$or = [{ subject: new RegExp(escapeRegex(search), 'i') }, { ticketId: new RegExp(escapeRegex(search), 'i') }];
   const skip = (Number(page) - 1) * Number(limit);
   const [tickets, total] = await Promise.all([
     Ticket.find(filter).sort({ createdAt: -1 }).skip(skip).limit(Number(limit)).lean(),
@@ -380,7 +422,7 @@ export const getLayoutRacks = asyncHandler(async (req, res) => {
 export const getMedicineLocation = asyncHandler(async (req, res) => {
   const { q = '' } = req.query;
   const Medicine = getMedicineModel(req.db);
-  const meds = await Medicine.find({ name: new RegExp(q, 'i'), isActive: true }).limit(5).lean();
+  const meds = await Medicine.find({ name: new RegExp(escapeRegex(q), 'i'), isActive: true }).limit(5).lean();
   const result = meds.map(m => ({
     _id: m._id, name: m.name, rackLabel: m.rackLabel || 'Unknown',
     stock: m.currentStock, status: m.currentStock <= 0 ? 'out' : m.currentStock <= m.reorderLevel ? 'low' : 'available',

@@ -46,6 +46,7 @@ import {
   // NEW: Bulk Upload
   bulkUploadMedicines,
   previewBulkUpload,
+  getBulkUploadStatus,
 } from "../../../controllers/tenant/franchise/medicineController.js";
 
 // ── Supplier Masters (shared Category / Unit / Company) ──
@@ -217,6 +218,7 @@ const excelUpload = multer({
 
 // ── Medicines ─────────────────────────────────────────────────────────────────
 router.get("/medicines/meta", getMedicineMeta);
+router.get("/medicines/bulk-upload/status/:jobId", getBulkUploadStatus);
 
 // ── Medicine Masters (Category / Unit / Company) — shared with Supplier Portal ──
 router.get("/medicines/masters/all", getAllMasters);
