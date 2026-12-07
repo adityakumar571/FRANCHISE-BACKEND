@@ -11,6 +11,7 @@ const SaleItemSchema = new mongoose.Schema({
   ptr:          { type: Number },
   discountPct:  { type: Number, default: 0 },
   gstPct:       { type: Number, default: 0 },
+  hsnCode:      { type: String },
   amount:       { type: Number, required: true },
 }, { _id: false });
 

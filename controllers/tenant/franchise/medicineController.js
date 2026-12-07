@@ -1,5 +1,6 @@
 /* eslint-disable */
 import fs from "fs";
+import mongoose from "mongoose";
 import { asyncHandler } from "../../../utils/asyncHandler.js";
 import { apiResponse } from "../../../utils/apiResponse.js";
 import { getMedicineModel } from "../../../models/tenant/franchise/Medicine.model.js";
@@ -8,6 +9,219 @@ import { getRackModel } from "../../../models/tenant/franchise/Rack.model.js";
 import { getCounterModel } from "../../../models/tenant/franchise/Counter.model.js";
 import SupplierMaster from "../../../models/SupplierMaster.model.js";
 import { escapeRegex } from '../../../utils/wholesalePricing.js';
+
+// ── Counter + Rack auto-assign ────────────────────────────────────────────────
+// Rule: user ne counter/rack select kiya hai to WAHI use hoga. Kuch select nahi
+// kiya to pehle se bane hue sabse pehle wale Active counter + uske rack use honge.
+// First-time franchise mein agar counter/rack bilkul nahi hai, to auto-create:
+//   Counter → code MAIN (MAIN-1, MAIN-2... agar MAIN busy ho), name "Main Counter"
+//   Rack    → code RACK-A (RACK-A-1... agar busy ho), usi counter ke under
+// rackId agar ObjectId hai to _id se, warna rack CODE samajh kar find/create hoga
+// (bulk-upload form ka free-text rack isiliye kaam karta hai).
+const badReq = (msg) => { const e = new Error(msg); e.statusCode = 400; return e; };
+
+const createRackWithCode = async (Rack, counterId, baseCode) => {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const code = attempt === 0 ? baseCode : `${baseCode}-${attempt}`;
+    try {
+      const rack = await Rack.create({
+        counterId: new mongoose.Types.ObjectId(counterId),
+        code, name: code,
+        shelves: 5, rowsPerShelf: 3, columnsPerRow: 4, capacity: 200,
+        status: 'Active', isActive: true,
+      });
+      return { rack: rack.toObject ? rack.toObject() : rack, created: true };
+    } catch (err) {
+      if (err.code !== 11000) throw err; // duplicate code → next try
+    }
+  }
+  return { rack: await Rack.findOne({ code: baseCode }).lean(), created: false };
+};
+
+export const ensureCounterAndRack = async (db, { counterId = null, rackId = null } = {}) => {
+  const Counter = getCounterModel(db);
+  const Rack = getRackModel(db);
+  let createdCounter = false;
+  let createdRack = false;
+  let counter = null;
+
+  const activeQ = { isActive: { $ne: false }, status: { $ne: 'Inactive' } };
+
+  // ── Counter resolve ──
+  if (counterId) {
+    if (!mongoose.Types.ObjectId.isValid(counterId)) throw badReq('Invalid counterId');
+    counter = await Counter.findById(counterId).lean();
+    if (!counter) throw badReq('Counter not found');
+  } else {
+    counter = await Counter.findOne(activeQ).sort({ createdAt: 1, code: 1 }).lean();
+    if (!counter) {
+      for (let attempt = 0; attempt < 50 && !counter; attempt++) {
+        const code = attempt === 0 ? 'MAIN' : `MAIN-${attempt}`;
+        try {
+          const c = await Counter.create({
+            code, name: 'Main Counter', location: 'Main Store',
+            description: 'Auto-created on first medicine upload',
+            status: 'Active', isActive: true,
+          });
+          counter = c.toObject ? c.toObject() : c;
+          createdCounter = true;
+        } catch (err) {
+          if (err.code !== 11000) throw err; // duplicate code → next try
+        }
+      }
+      if (!counter) counter = await Counter.findOne({ code: 'MAIN' }).lean();
+    }
+  }
+  if (!counter) throw badReq('Could not resolve a counter for this franchise');
+
+  // ── Rack resolve ──
+  let rack = null;
+  const rackInput = rackId ? String(rackId).trim() : '';
+  if (rackInput) {
+    if (/^[0-9a-fA-F]{24}$/.test(rackInput)) {
+      rack = await Rack.findById(rackInput).lean();
+      if (!rack) throw badReq('Rack not found');
+    } else {
+      const code = rackInput.toUpperCase();
+      rack = await Rack.findOne({ code }).lean();
+      if (!rack) {
+        const made = await createRackWithCode(Rack, counter._id, code);
+        rack = made.rack; createdRack = made.created;
+      }
+    }
+  } else {
+    rack = await Rack.findOne({ ...activeQ, counterId: counter._id })
+      .sort({ createdAt: 1, code: 1 }).lean();
+    if (!rack) {
+      const made = await createRackWithCode(Rack, counter._id, 'RACK-A');
+      rack = made.rack; createdRack = made.created;
+    }
+  }
+  if (!rack) throw badReq('Could not resolve a rack for this franchise');
+
+  const rackLocation = {
+    rackId: rack.code, shelf: 1, row: 'A', column: 1,
+    position: `${rack.code}-1-A-1`,
+  };
+  return {
+    counter, rack,
+    counterId: counter._id,
+    createdCounter, createdRack,
+    rackLocation,
+    assignment: {
+      counterId: counter._id, counterCode: counter.code, counterName: counter.name,
+      rackId: rack._id, rackCode: rack.code, rackName: rack.name,
+      createdCounter, createdRack,
+    },
+  };
+};
+
+// ── Medicine slot (rack position) allocation ────────────────────────────────
+// Rule: 1 medicine = 1 slot (position, e.g. RACK-A-2-B-3).
+//   - Same medicine (name + strength + packSize match) → apna PURANA slot rakhti hai
+//   - Nayi / alag medicine → agla KHAALI slot milta hai (duplicate position nahi)
+//   - Ek rack ke saare slots bhar jayen → usi counter ke under agla rack
+//     (RACK-B, RACK-C...) auto-create hokar uske slots use hote hain
+const clampInt = (v, min, max, dflt) => {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : dflt;
+};
+
+const positionOfLocation = (loc) =>
+  loc?.position ||
+  (loc?.rackId && loc.shelf && loc.row && loc.column
+    ? `${loc.rackId}-${loc.shelf}-${loc.row}-${loc.column}`
+    : null);
+
+const rackSlotPositions = (rack = {}) => {
+  const shelves = clampInt(rack.shelves, 1, 20, 5);
+  const rows = clampInt(rack.rowsPerShelf, 1, 26, 3);
+  const cols = clampInt(rack.columnsPerRow, 1, 50, 4);
+  const out = [];
+  for (let s = 1; s <= shelves; s++)
+    for (let r = 0; r < rows; r++)
+      for (let c = 1; c <= cols; c++) {
+        const row = String.fromCharCode(65 + r);
+        out.push({ shelf: s, row, column: c, position: `${rack.code}-${s}-${row}-${c}` });
+      }
+  return out;
+};
+
+export const createNextRackForCounter = async (db, counterId, template = null) => {
+  const Rack = getRackModel(db);
+  const used = new Set(
+    (await Rack.find().select('code').lean()).map((r) => String(r.code || '').toUpperCase())
+  );
+  const candidates = [];
+  for (let i = 0; i < 26; i++) candidates.push(`RACK-${String.fromCharCode(65 + i)}`);
+  for (let n = 1; n <= 99; n++) candidates.push(`RACK-A${n}`, `RACK-${n}`);
+
+  for (const code of candidates) {
+    if (used.has(code)) continue;
+    try {
+      const rack = await Rack.create({
+        counterId: new mongoose.Types.ObjectId(counterId),
+        code, name: code,
+        shelves: template?.shelves || 5,
+        rowsPerShelf: template?.rowsPerShelf || 3,
+        columnsPerRow: template?.columnsPerRow || 4,
+        capacity: template?.capacity || 200,
+        status: 'Active', isActive: true,
+      });
+      return rack.toObject ? rack.toObject() : rack;
+    } catch (err) {
+      if (err.code !== 11000) throw err; // code clash → agla candidate
+    }
+  }
+  throw new Error('Could not create a new rack (all rack codes in use)');
+};
+
+// Standalone allocator (single medicine create ke liye). Bulk upload apna
+// in-memory version use karta hai taaki har row par DB query na pade.
+export const allocateMedicineSlot = async (db, { counterId, preferredRackId = null } = {}) => {
+  const Rack = getRackModel(db);
+  const Medicine = getMedicineModel(db);
+  const activeQ = { isActive: { $ne: false }, status: { $ne: 'Inactive' } };
+
+  let racks = await Rack.find({ ...activeQ, counterId: new mongoose.Types.ObjectId(counterId) })
+    .sort({ createdAt: 1, code: 1 }).lean();
+
+  if (preferredRackId) {
+    const pref = racks.find(
+      (r) => String(r._id) === String(preferredRackId) ||
+        String(r.code).toUpperCase() === String(preferredRackId).toUpperCase()
+    );
+    if (pref) racks = [pref, ...racks.filter((r) => r !== pref)];
+  }
+
+  const occupied = new Map(); // rackCode -> Set(position)
+  const existing = await Medicine.find({ 'rackLocation.rackId': { $exists: true, $ne: null } })
+    .select('rackLocation').lean();
+  for (const m of existing) {
+    const pos = positionOfLocation(m.rackLocation);
+    if (!pos) continue;
+    const code = m.rackLocation.rackId;
+    if (!occupied.has(code)) occupied.set(code, new Set());
+    occupied.get(code).add(pos);
+  }
+
+  let createdRack = false;
+  for (let idx = 0; ; idx++) {
+    if (idx >= racks.length) {
+      racks.push(await createNextRackForCounter(db, counterId, racks[racks.length - 1] || null));
+      createdRack = true;
+    }
+    const rack = racks[idx];
+    const taken = occupied.get(rack.code) || new Set();
+    const slot = rackSlotPositions(rack).find((s) => !taken.has(s.position));
+    if (slot) {
+      return {
+        rack, createdRack,
+        rackLocation: { rackId: rack.code, ...slot },
+      };
+    }
+  }
+};
 
 // ── GET /api/franchise/medicines?search=&category=&formulation=&company=&status=&page=&limit=&withLocation=
 export const getMedicines = asyncHandler(async (req, res) => {
@@ -290,34 +504,39 @@ export const createMedicine = asyncHandler(async (req, res) => {
 
   // Validate counter & rack - simplified approach
   // Frontend sends: { counterId, rackId } OR { rackLocation: { rackId, shelf, row, column } }
+  // Agar counter/rack nahi bheja to ensureCounterAndRack() pehle se bane hue use
+  // karega, aur first-time franchise mein MAIN counter + RACK-A auto-create kar dega.
   let rackLocation = req.body.rackLocation;
+  let ensuredAssignment = null;
 
   if (!rackLocation) {
-    // NEW: Accept simple counterId + rackId from frontend
-    if (!req.body.counterId || !req.body.rackId) {
+    let ensured;
+    try {
+      ensured = await ensureCounterAndRack(req.db, {
+        counterId: req.body.counterId || null,
+        rackId: req.body.rackId || null,
+      });
+    } catch (err) {
       return res
-        .status(400)
-        .json(new apiResponse(400, null, "Counter and Rack are required"));
+        .status(err.statusCode || 400)
+        .json(new apiResponse(err.statusCode || 400, null, err.message));
     }
-
-    // Look up rack to get its code
-    const rack = await Rack.findById(req.body.rackId).lean();
-    if (!rack) {
-      return res.status(400).json(new apiResponse(400, null, "Rack not found"));
-    }
-
-    // Auto-generate default rackLocation with shelves/rows/columns
-    // Position format: RACK-CODE-1-A-1 (rackCode-shelf-row-column)
-    rackLocation = {
-      rackId: rack.code, // Use rack code (e.g. "RACK-A")
-      shelf: 1, // Default shelf
-      row: "A", // Default row
-      column: 1, // Default column
-      position: `${rack.code}-1-A-1`, // Auto-generated position
-    };
+    req.body.counterId = ensured.counterId;
+    ensuredAssignment = ensured.assignment;
+    // Fixed "1-A-1" nahi — rack ka agla khaali slot lo (bhar gaya ho to naya rack)
+    const allocated = await allocateMedicineSlot(req.db, {
+      counterId: ensured.counterId,
+      preferredRackId: ensured.rack._id,
+    });
+    rackLocation = allocated.rackLocation;
+    ensuredAssignment.rackCode = allocated.rack.code;
+    ensuredAssignment.racksUsed = [allocated.rack.code];
+    if (allocated.createdRack) ensuredAssignment.createdRack = true;
 
     console.log(
-      "🔧 [createMedicine] Auto-generated rackLocation:",
+      "🔧 [createMedicine] Counter/Rack assigned:",
+      ensuredAssignment,
+      "rackLocation:",
       rackLocation,
     );
   } else if (rackLocation && !rackLocation.position) {
@@ -401,6 +620,7 @@ export const createMedicine = asyncHandler(async (req, res) => {
         imageUrl: med.imageUrl, // ← ADD THIS
         counterId: med.counterId,
         rackLocation: med.rackLocation,
+        assignment: ensuredAssignment,
         currentStock: med.currentStock,
         batches: med.batches,
       },
@@ -1283,9 +1503,15 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
   if (!force) {
     const prev = await J.findPreviousUpload(req.db, owner, hash);
     if (prev) {
-      cleanup();
-      return res.status(409).json(new apiResponse(409, { duplicateFile: true, uploadedAt: prev.createdAt, summary: prev.summary },
-        `This exact file was already uploaded on ${new Date(prev.createdAt).toLocaleString("en-IN")}. Upload again only if you really want to.`));
+      // Test ke liye saari medicines delete kar di hon (DB khaali) to wahi file
+      // dobara chalegi — double-stock ka risk hi nahi hai jab data hi nahi hai.
+      const medCount = await Medicine.countDocuments({}).catch(() => 1);
+      if (medCount > 0) {
+        cleanup();
+        return res.status(409).json(new apiResponse(409, { duplicateFile: true, uploadedAt: prev.createdAt, summary: prev.summary },
+          `This exact file was already uploaded on ${new Date(prev.createdAt).toLocaleString("en-IN")}. Upload again only if you really want to.`));
+      }
+      console.log("[bulkUpload] Database is empty — duplicate-file guard bypassed (test re-upload)");
     }
   }
 
@@ -1294,28 +1520,89 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
   if (!parseResult.success) { cleanup(); return res.status(400).json(new apiResponse(400, null, parseResult.error)); }
   const rows = parseResult.medicines;
 
-  if (counterId) {
-    const counter = await getCounterModel(req.db).findById(counterId).catch(() => null);
-    if (!counter) { cleanup(); return res.status(400).json(new apiResponse(400, null, "Counter not found")); }
+  // ── 2b. Counter + Rack auto-assign ──
+  // Selected hai to wahi, warna franchise ka pehla active counter/rack,
+  // warna first-time pe MAIN counter + RACK-A auto-create. Har nayi medicine
+  // isi location par banegi; purani medicine mein sirf location khaali ho to bharegi.
+  let resolvedCounterId = counterId || null;
+  let rackLocation;
+  let assignmentInfo = null;
+  try {
+    const ensured = await ensureCounterAndRack(req.db, {
+      counterId: counterId || null,
+      rackId: defaultRackId || null,
+    });
+    resolvedCounterId = ensured.counterId;
+    rackLocation = ensured.rackLocation; // fallback (pehla slot) — asal allocation neeche slot-allocator se hoga
+    assignmentInfo = { ...ensured.assignment, racksUsed: [] };
+    console.log("[bulkUpload] Counter/Rack assigned:", assignmentInfo);
+  } catch (err) {
+    cleanup();
+    return res.status(err.statusCode || 400).json(new apiResponse(err.statusCode || 400, null, err.message));
   }
-  const defaultRack = defaultRackId ? await Rack.findById(defaultRackId).catch(() => null) : null;
-  const rackLocation = defaultRack
-    ? { rackId: defaultRack.code, shelf: 1, row: "A", column: 1, position: `${defaultRack.code}-1-A-1` }
-    : undefined;
 
   // ── 3. Process rows (duplicates skipped, never double-added) ──
   const process = async (onProgress) => {
-    const results = { created: [], updated: [], skipped: [], failed: [],
+    const results = { created: [], updated: [], skipped: [], failed: [], assignment: assignmentInfo,
       summary: { total: rows.length, created: 0, updated: 0, skipped: 0, failed: 0 } };
 
     // load existing medicines once → fast + consistent matching (name + strength + pack)
     const existing = new Map();
     const byNameStrength = new Map();
-    (await Medicine.find({}).select("_id name strength packSize batches").lean()).forEach((m) => {
+    const allExisting = await Medicine.find({}).select("_id name strength packSize batches rackLocation counterId").lean();
+    allExisting.forEach((m) => {
       existing.set(J.medicineKey(m), m);
       byNameStrength.set(`${J.norm(m.name)}|${J.norm(m.strength)}`, m);
     });
     const seenInFile = new Map();
+
+    // ── Slot allocator: har nayi medicine ko agla KHAALI slot, rack bharne par naya rack ──
+    let allocRacks = await Rack.find({
+      counterId: new mongoose.Types.ObjectId(resolvedCounterId),
+      isActive: { $ne: false }, status: { $ne: 'Inactive' },
+    }).sort({ createdAt: 1, code: 1 }).lean();
+    if (assignmentInfo?.rackId) {
+      const pref = allocRacks.find((r) => String(r._id) === String(assignmentInfo.rackId));
+      if (pref) allocRacks = [pref, ...allocRacks.filter((r) => r !== pref)];
+    }
+    const occupiedSlots = new Map(); // rackCode -> Set(position)
+    const positionCounts = new Map(); // position -> kitni medicines us par hain (duplicate repair ke liye)
+    for (const m of allExisting) {
+      const pos = positionOfLocation(m.rackLocation);
+      if (!pos) continue;
+      const code = m.rackLocation.rackId;
+      if (!occupiedSlots.has(code)) occupiedSlots.set(code, new Set());
+      occupiedSlots.get(code).add(pos);
+      positionCounts.set(pos, (positionCounts.get(pos) || 0) + 1);
+    }
+    const claimedPositions = new Set(); // is upload mein pehli medicine jo duplicate slot par mili, wahi rakhegi
+    const markRackUsed = (code) => {
+      if (code && assignmentInfo && !assignmentInfo.racksUsed.includes(code)) {
+        assignmentInfo.racksUsed.push(code);
+      }
+    };
+    let allocRackIdx = 0;
+    const allocateSlot = async () => {
+      for (;;) {
+        if (allocRackIdx >= allocRacks.length) {
+          const made = await createNextRackForCounter(
+            req.db, resolvedCounterId, allocRacks[allocRacks.length - 1] || null
+          );
+          allocRacks.push(made);
+          if (assignmentInfo) assignmentInfo.createdRack = true;
+        }
+        const rack = allocRacks[allocRackIdx];
+        const taken = occupiedSlots.get(rack.code) || new Set();
+        const slot = rackSlotPositions(rack).find((s) => !taken.has(s.position));
+        if (slot) {
+          taken.add(slot.position);
+          occupiedSlots.set(rack.code, taken);
+          markRackUsed(rack.code);
+          return { rackId: rack.code, ...slot };
+        }
+        allocRackIdx++; // ye rack full hai → agla rack
+      }
+    };
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -1337,18 +1624,48 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
         const match = existing.get(key) || (!J.norm(row.packSize) ? byNameStrength.get(`${J.norm(row.name)}|${J.norm(row.strength)}`) : null);
 
         if (match) {
+          // Same medicine → apna purana slot hi rakhegi (naya slot nahi milega).
+          // Lekin agar purana slot DUPLICATE hai (ek se zyada medicines ek hi
+          // position par — purani galat auto-assign wali), to is upload mein jo
+          // medicine pehle us slot par milegi wahi rakhegi, baaki ko agla
+          // khaali slot dekar SLOT REPAIR ho jayega.
+          const matchPos = positionOfLocation(match.rackLocation);
+          let needsRelocation = false;
+          if (matchPos && (positionCounts.get(matchPos) || 0) > 1) {
+            if (claimedPositions.has(matchPos)) needsRelocation = true;
+            else claimedPositions.add(matchPos);
+          }
+          const relocateDoc = async (doc) => {
+            doc.rackLocation = await allocateSlot();
+            if (!doc.counterId) doc.counterId = resolvedCounterId;
+            doc.updatedBy = req.user?._id;
+            await doc.save();
+            match.rackLocation = doc.rackLocation;
+          };
+          if (match.rackLocation?.rackId && !needsRelocation) markRackUsed(match.rackLocation.rackId);
           if (!batch) {
+            if (needsRelocation) {
+              const doc0 = await Medicine.findById(match._id);
+              if (doc0) await relocateDoc(doc0);
+            }
             results.skipped.push({ row: rowNo, name: label, reason: "Medicine already exists" });
             results.summary.skipped++; continue;
           }
           const exists = (match.batches || []).some((b) => String(b.batchNo).trim().toLowerCase() === batch.batchNo.toLowerCase())
             || await MedicineBatch.exists({ medicineId: match._id, batchNo: batch.batchNo });
           if (exists) {
+            if (needsRelocation) {
+              const doc0 = await Medicine.findById(match._id);
+              if (doc0) await relocateDoc(doc0);
+            }
             results.skipped.push({ row: rowNo, name: label, reason: `Batch ${batch.batchNo} already exists — not added again` });
             results.summary.skipped++; continue;
           }
           const doc = await Medicine.findById(match._id);
           doc.batches.push(batch);
+          // Location pehle se hai to wahi rakho; khaali/duplicate hai to agla khaali slot do
+          if (!doc.counterId) doc.counterId = resolvedCounterId;
+          if (!doc.rackLocation?.rackId || needsRelocation) doc.rackLocation = await allocateSlot();
           doc.updatedBy = req.user?._id;
           await doc.save(); // pre-save recalculates currentStock
           await MedicineBatch.create({
@@ -1360,8 +1677,9 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
           results.updated.push({ row: rowNo, name: doc.name, action: "batch_added", medicineId: doc._id, batchNo: batch.batchNo, quantity: batch.quantity });
           results.summary.updated++;
         } else {
-          const data = prepareMedicineData(row, counterId, null);
-          data.rackLocation = rackLocation;
+          const data = prepareMedicineData(row, resolvedCounterId, null);
+          // Har nayi medicine ko uska ALAG khaali slot (rack bhar gaya to naya rack)
+          data.rackLocation = await allocateSlot();
           if (batch) data.batches = [batch];
           data.createdBy = req.user?._id;
           const med = await Medicine.create(data);
@@ -1372,7 +1690,7 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
               rackLocation: med.rackLocation, isActive: true,
             });
           }
-          const lean = { _id: med._id, name: med.name, strength: med.strength, packSize: med.packSize, batches: med.batches };
+          const lean = { _id: med._id, name: med.name, strength: med.strength, packSize: med.packSize, batches: med.batches, rackLocation: med.rackLocation, counterId: med.counterId };
           existing.set(J.medicineKey(lean), lean);
           byNameStrength.set(`${J.norm(lean.name)}|${J.norm(lean.strength)}`, lean);
           results.created.push({ row: rowNo, name: med.name, action: "created", medicineId: med._id, batchCount: batch ? 1 : 0 });
@@ -1393,7 +1711,8 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
   // async mode → respond immediately with a jobId; frontend polls progress
   if (runAsync) {
     const jobId = J.createJob(owner, rows.length, req.file.originalname);
-    res.status(202).json(new apiResponse(202, { jobId, total: rows.length }, "Upload started"));
+    J.updateJob(jobId, { assignment: assignmentInfo });
+    res.status(202).json(new apiResponse(202, { jobId, total: rows.length, assignment: assignmentInfo }, "Upload started"));
     process((done, sum) => J.updateJob(jobId, { processed: done, ...sum }))
       .then((r) => J.finishJob(jobId, r))
       .catch((e) => J.finishJob(jobId, null, e.message))

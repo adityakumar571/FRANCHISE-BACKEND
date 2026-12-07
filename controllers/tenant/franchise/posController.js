@@ -21,6 +21,17 @@ import { getFranchiseSettingsModel } from '../../../models/tenant/franchise/Fran
 import Tenant from '../../../models/tenant.model.js';
 import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
+// Per-medicine GST% — source of truth Medicine master hai (Excel GST% / Add Medicine).
+// Legacy docs mein gstPercent missing ho to gst string ("12%") se, phir default 12 se lo.
+const medicineGstPct = (m) => {
+  if (m?.gstPercent !== null && m?.gstPercent !== undefined && m?.gstPercent !== '') {
+    const n = Number(m.gstPercent);
+    if (Number.isFinite(n)) return n;
+  }
+  const s = parseFloat(String(m?.gst || '').replace('%', ''));
+  return Number.isFinite(s) ? s : 12;
+};
+
 // ────────────────────────────────────────────────────────────────────────────
 // GET /api/franchise/pos/medicines/search?q=&category=&company=&page=
 // Search medicines for POS billing (name/salt/barcode)
@@ -68,7 +79,9 @@ export const searchMedicines = asyncHandler(async (req, res) => {
       stock:   m.currentStock,
       batch:   firstBatch?.batchNo ?? '—',
       exp:     firstBatch?.expiryDate ? new Date(firstBatch.expiryDate).toLocaleDateString('en-IN', { month: '2-digit', year: 'numeric' }) : '—',
-      gst:     m.gstPercent,
+      gst:     medicineGstPct(m),
+      gstPct:  medicineGstPct(m),
+      hsnCode: m.hsnCode || '',
       barcode: m.barcode,
       rackLabel: m.rackLabel,
       // ← ALL BATCHES: only with qty > 0
@@ -80,6 +93,7 @@ export const searchMedicines = asyncHandler(async (req, res) => {
         availableQty: b.availableQty,
         mrp: b.mrp,
         ptr: b.mrp,
+        gstPct: Number(b.gst) || 0,
         expiry: b.expiryDate ? new Date(b.expiryDate).toLocaleDateString('en-IN', { month: '2-digit', year: 'numeric' }) : '—',
         expiryDate: b.expiryDate,
         purchasePrice: b.purchasePrice,
@@ -124,7 +138,9 @@ export const getMedicineByBarcode = asyncHandler(async (req, res) => {
       stock:   batch.medicineId.currentStock,
       batch:   batch.batchNo,
       exp:     new Date(batch.expiryDate).toLocaleDateString('en-IN', { month: '2-digit', year: 'numeric' }),
-      gst:     batch.medicineId.gstPercent,
+      gst:     medicineGstPct(batch.medicineId),
+      gstPct:  medicineGstPct(batch.medicineId),
+      hsnCode: batch.medicineId.hsnCode || '',
       batches: allBatches.map(b => ({
         _id: b._id,
         batchId: b._id,
@@ -133,6 +149,7 @@ export const getMedicineByBarcode = asyncHandler(async (req, res) => {
         availableQty: b.availableQty,
         mrp: b.mrp,
         ptr: b.mrp,
+        gstPct: Number(b.gst) || 0,
         expiry: b.expiryDate ? new Date(b.expiryDate).toLocaleDateString('en-IN', { month: '2-digit', year: 'numeric' }) : '—',
         expiryDate: b.expiryDate,
       })),
@@ -155,7 +172,9 @@ export const getMedicineByBarcode = asyncHandler(async (req, res) => {
     stock:   medicine.currentStock,
     batch:   firstBatch?.batchNo ?? '—',
     exp:     firstBatch?.expiryDate ? new Date(firstBatch.expiryDate).toLocaleDateString('en-IN', { month: '2-digit', year: 'numeric' }) : '—',
-    gst:     medicine.gstPercent,
+    gst:     medicineGstPct(medicine),
+    gstPct:  medicineGstPct(medicine),
+    hsnCode: medicine.hsnCode || '',
     batches: allBatches.map(b => ({
       _id: b._id,
       batchId: b._id,
@@ -164,6 +183,7 @@ export const getMedicineByBarcode = asyncHandler(async (req, res) => {
       availableQty: b.availableQty,
       mrp: b.mrp,
       ptr: b.mrp,
+      gstPct: Number(b.gst) || 0,
       expiry: b.expiryDate ? new Date(b.expiryDate).toLocaleDateString('en-IN', { month: '2-digit', year: 'numeric' }) : '—',
       expiryDate: b.expiryDate,
     })),
@@ -334,6 +354,31 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
   const MedicineBatch = getMedicineBatchModel(req.db);
   const Customer    = getCustomerModel(req.db);
 
+  // GST% / HSN source of truth = Medicine master. Item ka gstPct missing/zero
+  // hai (aur medicine ka rate > 0 hai) to master se bhar do — invoice hamesha
+  // usi medicine ke set GST% par banta hai, koi fixed rate nahi lagta.
+  let finalGstAmt = Number(gstAmt) || 0;
+  let finalTotalAmt = Number(totalAmt) || 0;
+  {
+    let enrichedDelta = 0;
+    for (const item of items) {
+      if (!item.medicineId) continue;
+      const med = await Medicine.findById(item.medicineId).select('gstPercent gst hsnCode').lean().catch(() => null);
+      if (!med) continue;
+      if (!item.hsnCode) item.hsnCode = med.hsnCode || '';
+      const masterGst = medicineGstPct(med);
+      const sentGst = Number(item.gstPct) || 0;
+      if (!(sentGst > 0) && masterGst > 0) {
+        item.gstPct = masterGst;
+        enrichedDelta += (Number(item.amount) || 0) * (masterGst - sentGst) / 100;
+      }
+    }
+    if (enrichedDelta !== 0) {
+      finalGstAmt = +(finalGstAmt + enrichedDelta).toFixed(2);
+      finalTotalAmt = +(finalTotalAmt + enrichedDelta).toFixed(2);
+    }
+  }
+
   // Generate invoice number
   const today     = new Date();
   const year      = today.getFullYear();
@@ -343,20 +388,67 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
   const invoice = await SaleInvoice.create({
     invoiceNo, invoiceDate: today,
     customerId, customerName: customerName || 'Walk-in Customer', customerPhone,
-    items, subtotal, discountAmt, gstAmt, roundOff,
-    totalAmt, paymentMode, paidAmt, dueAmt,
+    items, subtotal, discountAmt, gstAmt: finalGstAmt, roundOff,
+    totalAmt: finalTotalAmt, paymentMode, paidAmt, dueAmt,
     cashierName: 'Admin', status: 'Completed', notes,
   });
 
-  // Deduct stock from medicine and batch
-  for (const item of items) {
-    if (item.medicineId) {
-      await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: -item.qty } });
-      // Deduct from oldest batch first
-      const batch = await MedicineBatch.findOne({ medicineId: item.medicineId, qty: { $gte: item.qty }, isActive: true })
-        .sort({ expiryDate: 1 }).lean();
-      if (batch) {
-        await MedicineBatch.findByIdAndUpdate(batch._id, { $inc: { qty: -item.qty } });
+  // Deduct stock — frontend ne jo batch select kiya hai WAHI pehle katega;
+  // qty us batch se zyada ho to baaki sabse purane (FIFO, earliest expiry) batches se kategi.
+  // Pehle selected batch ignore hokar hamesha oldest batch se kat raha tha.
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    if (!item.medicineId) continue;
+    let remaining = Number(item.qty) || 0;
+    if (remaining <= 0) continue;
+
+    await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: -remaining } });
+
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const batches = await MedicineBatch.find({ medicineId: item.medicineId, qty: { $gt: 0 }, isActive: true })
+      .sort({ expiryDate: 1 }).lean();
+    // Expired batches kabhi sell nahi hote — FIFO sirf usable batches par
+    let ordered = batches.filter((b) => !b.expiryDate || new Date(b.expiryDate) >= today);
+    if (item.batchId && String(item.batchId) !== String(item.medicineId)) {
+      const sel = ordered.find((b) => String(b._id) === String(item.batchId));
+      if (sel) ordered = [sel, ...ordered.filter((b) => b !== sel)];
+    }
+
+    const deducted = []; // { batchId, batchNo, qty }
+    for (const b of ordered) {
+      if (remaining <= 0) break;
+      const take = Math.min(remaining, Number(b.qty) || 0);
+      if (take <= 0) continue;
+      await MedicineBatch.findByIdAndUpdate(b._id, { $inc: { qty: -take } });
+      deducted.push({ batchId: b._id, batchNo: b.batchNo, qty: take });
+      remaining -= take;
+    }
+
+    if (deducted.length) {
+      // Embedded batches (Medicine.batches[].availableQty) bhi sync karo,
+      // warna agle save par currentStock purane embedded stock se wapas ban jayega
+      try {
+        const medDoc = await Medicine.findById(item.medicineId);
+        if (medDoc && Array.isArray(medDoc.batches) && medDoc.batches.length) {
+          for (const d of deducted) {
+            const eb = medDoc.batches.find(
+              (x) => String(x.batchNo || '').trim().toLowerCase() === String(d.batchNo || '').trim().toLowerCase()
+            );
+            if (eb) eb.availableQty = Math.max(0, (eb.availableQty ?? eb.quantity ?? 0) - d.qty);
+          }
+          await medDoc.save();
+        }
+      } catch (e) {
+        console.error('[createSaleInvoice] embedded batch sync failed:', e.message);
+      }
+      // Invoice par asal mein kata batch record karo (print/return ke liye sahi rahega)
+      try {
+        await SaleInvoice.updateOne(
+          { _id: invoice._id },
+          { $set: { [`items.${idx}.batchId`]: deducted[0].batchId, [`items.${idx}.batchNo`]: deducted.map((d) => d.batchNo).join('+') } }
+        );
+      } catch (e) {
+        console.error('[createSaleInvoice] invoice batch update failed:', e.message);
       }
     }
   }
