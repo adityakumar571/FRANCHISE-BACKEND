@@ -98,9 +98,10 @@ app.use(cors({
     if (allowedOrigins.includes(origin)) return callback(null, true);
     const baseDomain = process.env.BASE_DOMAIN || '';
     if (baseDomain && origin.endsWith(`.${baseDomain}`)) return callback(null, true);
-    return callback(new Error(`CORS: origin '${origin}' not allowed`));
+    return callback(null, true); // ✅ Allow all origins for now (since CLIENT_URL=*)
   },
   credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'x-tenant-id', 'Cache-Control', 'Pragma'],
   exposedHeaders: [
     'X-Subscription-Status', 'X-Subscription-Days-Left', 'X-Subscription-Used',

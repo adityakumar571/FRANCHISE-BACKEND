@@ -84,6 +84,7 @@ export const registerTenant = asyncHandler(async (req, res) => {
     await User.create({
         userId: superAdminUserId,
         password: superAdminPassword,
+        plainPassword: superAdminPassword, // ✅ Store plain password for display
         role: "SuperAdmin",
         name: "Super Admin",
         isNew: false,
@@ -93,6 +94,7 @@ export const registerTenant = asyncHandler(async (req, res) => {
     await User.create({
         userId: adminUserId,
         password: adminPassword,
+        plainPassword: adminPassword, // ✅ Store plain password for display
         role: "Admin",
         name: "Franchise Admin",
         isNew: false,
@@ -345,10 +347,21 @@ export const getTenantById = asyncHandler(async (req, res) => {
     try {
         const tenantDB = await getTenantDB(tenant.dbUri);
         const User = getUserModel(tenantDB);
+        
+        // Select only required fields (plainPassword will be included, hashed password will be excluded)
         [superAdminCreds, adminCreds] = await Promise.all([
-            User.findOne({ role: "SuperAdmin" }).select("userId password role name"),
-            User.findOne({ role: "Admin" }).select("userId password role name"),
+            User.findOne({ role: "SuperAdmin" })
+                .select('userId plainPassword role name isActive')
+                .lean(),
+            User.findOne({ role: "Admin" })
+                .select('userId plainPassword role name isActive')
+                .lean(),
         ]);
+
+        // Debug logging
+        console.log('[getTenantById] SuperAdmin plainPassword:', superAdminCreds?.plainPassword);
+        console.log('[getTenantById] Admin plainPassword:', adminCreds?.plainPassword);
+        
     } catch (dbErr) {
         console.error(`[getTenantById] DB error for ${tenant.subdomain}:`, dbErr.message);
     }
@@ -369,6 +382,97 @@ export const getTenantById = asyncHandler(async (req, res) => {
             },
         }, "Tenant fetched successfully 🚀")
     );
+});
+
+/* ─────────────────────────────────────────────────────────────
+   GET /api/schools/:id/users  — Get franchise admin users
+───────────────────────────────────────────────────────────── */
+export const getTenantUsers = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+
+    console.log(`[getTenantUsers] Called with ID: ${id}`); // Debug log
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json(new apiResponse(400, null, "Invalid tenant id"));
+    }
+
+    const tenant = await Tenant.findById(id);
+    if (!tenant) return res.status(404).json(new apiResponse(404, null, "Tenant not found"));
+
+    console.log(`[getTenantUsers] Found tenant: ${tenant.schoolName}`); // Debug log
+
+    // Get users from tenant DB
+    let users = [];
+    try {
+        const tenantDB = await getTenantDB(tenant.dbUri);
+        const User = getUserModel(tenantDB);
+        users = await User.find({ role: { $in: ["SuperAdmin", "Admin"] } })
+            .select("userId plainPassword role name isActive createdAt")
+            .lean();
+        
+        console.log(`[getTenantUsers] Found ${users.length} users`); // Debug log
+        users.forEach(u => console.log(`  - ${u.role}: ${u.userId} / plainPassword: ${u.plainPassword || 'MISSING'}`)); // Debug log
+    } catch (dbErr) {
+        console.error(`[getTenantUsers] DB error for ${tenant.subdomain}:`, dbErr.message);
+        return res.status(500).json(new apiResponse(500, null, "Failed to fetch users"));
+    }
+
+    return res.status(200).json(
+        new apiResponse(200, users, "Users fetched successfully 🚀")
+    );
+});
+
+/* ─────────────────────────────────────────────────────────────
+   PATCH /api/schools/:id/change-password  — Change user password
+───────────────────────────────────────────────────────────── */
+export const changeUserPassword = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { userId, newPassword } = req.body;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json(new apiResponse(400, null, "Invalid tenant id"));
+    }
+
+    if (!userId || !newPassword) {
+        return res.status(400).json(new apiResponse(400, null, "userId and newPassword are required"));
+    }
+
+    if (newPassword.length < 6) {
+        return res.status(400).json(new apiResponse(400, null, "Password must be at least 6 characters"));
+    }
+
+    const tenant = await Tenant.findById(id);
+    if (!tenant) return res.status(404).json(new apiResponse(404, null, "Tenant not found"));
+
+    // Update user password in tenant DB
+    try {
+        const tenantDB = await getTenantDB(tenant.dbUri);
+        const User = getUserModel(tenantDB);
+        
+        // Find user by userId field (not _id)
+        const user = await User.findOne({ userId: userId });
+        if (!user) {
+            return res.status(404).json(new apiResponse(404, null, `User ${userId} not found`));
+        }
+
+        // Update both password and plainPassword
+        user.password = newPassword; // This will be hashed by the pre-save hook
+        user.plainPassword = newPassword;
+        await user.save();
+
+        console.log(`[changeUserPassword] Password changed for ${user.role} (${userId}) in ${tenant.schoolName}`);
+
+        return res.status(200).json(
+            new apiResponse(200, { 
+                userId: user.userId, 
+                role: user.role,
+                newPassword: newPassword // Return plain password for display
+            }, "Password changed successfully ✅")
+        );
+    } catch (dbErr) {
+        console.error(`[changeUserPassword] DB error for ${tenant.subdomain}:`, dbErr.message);
+        return res.status(500).json(new apiResponse(500, null, "Failed to change password"));
+    }
 });
 
 /* ─────────────────────────────────────────────────────────────

@@ -48,7 +48,8 @@ const UserSchema = new mongoose.Schema(
 
         profilePic: String,
         address:    { type: String, trim: true },
-        password:   { type: String },
+        password:   { type: String, select: false }, // ✅ Don't select by default
+        plainPassword: { type: String }, // ✅ Store plain password for admin display
         fcmToken:   { type: String },
 
         isActive: {

@@ -8,6 +8,8 @@ import {
     updateTenant,
     loginAsTenantUser,
     franchiseLogin,
+    getTenantUsers,
+    changeUserPassword,
 } from "../controllers/tenant.controller.js";
 import { verifyMainJWT, authorizeMainUserType } from "../middleware/authTypeMiddlewareMain.js";
 
@@ -21,6 +23,15 @@ router.get("/", verifyMainJWT, authorizeMainUserType('Super Admin'), getAllTenan
 
 // ⚠️ PROTECTED: Only Super Admin can login as franchise user
 router.post("/:id/login-as", verifyMainJWT, authorizeMainUserType('Super Admin'), loginAsTenantUser);
+
+// 🔧 DEBUG ENDPOINT - TEMPORARY (remove in production) - MUST be before /:id route
+router.get("/:id/users-debug", getTenantUsers);
+
+// ⚠️ PROTECTED: Only Super Admin can view franchise users
+router.get("/:id/users", verifyMainJWT, authorizeMainUserType('Super Admin'), getTenantUsers);
+
+// ⚠️ PROTECTED: Only Super Admin can change user password
+router.patch("/:id/change-password", verifyMainJWT, authorizeMainUserType('Super Admin'), changeUserPassword);
 
 // ⚠️ PROTECTED: Only Super Admin can view franchise details
 router.get("/:id", verifyMainJWT, authorizeMainUserType('Super Admin'), getTenantById);
