@@ -8,7 +8,9 @@ export const tenantLogin = asyncHandler(async (req, res) => {
     return res.status(400).json(new apiResponse(400, null, "userId and password required"));
   }
   const User = getUserModel(req.db);
-  const user = await User.findOne({ userId });
+  
+  // ✅ Explicitly select password field for authentication
+  const user = await User.findOne({ userId }).select('+password');
   if (!user) return res.status(404).json(new apiResponse(404, null, "User not found"));
   
   // 🔐 Use bcrypt password comparison
@@ -18,7 +20,12 @@ export const tenantLogin = asyncHandler(async (req, res) => {
   const token = user.generateAuthToken();
   user.lastLogin = new Date();
   await user.save();
-  return res.status(200).json(new apiResponse(200, { user, token, tenant: req.tenant.subdomain }, "Login successful 🚀"));
+  
+  // Don't send password back in response
+  const userResponse = user.toObject();
+  delete userResponse.password;
+  
+  return res.status(200).json(new apiResponse(200, { user: userResponse, token, tenant: req.tenant.subdomain }, "Login successful 🚀"));
 });
 
 export const loginWithPassword = asyncHandler(async (req, res) => {
@@ -33,7 +40,15 @@ export const loginWithPassword = asyncHandler(async (req, res) => {
   const User = getUserModel(req.db);
 
   try {
-    const existingUser = await User.findOne({ userId });
+    // ✅ Explicitly fetch password field (override select: false)
+    const existingUser = await User.findOne({ userId }).select('+password +userId +role +activeStatus +name +email +phone +gender +isNew +createdAt +updatedAt');
+    
+    console.log('🔍 Login Debug:', {
+      userId,
+      userFound: !!existingUser,
+      hasPassword: !!existingUser?.password,
+      passwordLength: existingUser?.password?.length || 0
+    });
 
     if (!existingUser) {
       return res.status(400).json(new apiResponse(400, null, "User not found"));
@@ -106,17 +121,36 @@ export const getTenentProfile = asyncHandler(async (req, res) => {
 export const changePassword = asyncHandler(async (req, res) => {
   const userId = req.user?._id;
   const { oldPassword, newPassword } = req.body;
+  
+  console.log('🔐 Change Password Request:', { userId, hasOldPassword: !!oldPassword, hasNewPassword: !!newPassword });
+  
   if (!oldPassword || !newPassword) return res.status(400).json(new apiResponse(400, null, "Both passwords required"));
   if (newPassword.length < 6) return res.status(400).json(new apiResponse(400, null, "Min 6 characters"));
+  
   const User = getUserModel(req.db);
-  const user = await User.findById(userId);
+  
+  // ✅ Explicitly select password field for authentication
+  const user = await User.findById(userId).select('+password');
+  
+  console.log('🔍 Change Password Debug:', {
+    userFound: !!user,
+    hasPassword: !!user?.password,
+    passwordLength: user?.password?.length || 0
+  });
+  
   if (!user) return res.status(404).json(new apiResponse(404, null, "User not found"));
+  
+  if (!user.password) {
+    return res.status(400).json(new apiResponse(400, null, "Password is not set for this user"));
+  }
   
   // 🔐 Use bcrypt password comparison
   const isMatch = await user.comparePassword(oldPassword);
   if (!isMatch) return res.status(400).json(new apiResponse(400, null, "Old password incorrect"));
   
   user.password = newPassword; // Will be hashed by pre-save hook
+  user.plainPassword = newPassword; // Update plain password too
   await user.save();
+  
   return res.status(200).json(new apiResponse(200, null, "Password changed successfully"));
 });
