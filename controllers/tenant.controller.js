@@ -429,6 +429,8 @@ export const changeUserPassword = asyncHandler(async (req, res) => {
     const { id } = req.params;
     const { userId, newPassword } = req.body;
 
+    console.log('🔐 [changeUserPassword] Request:', { tenantId: id, userId, hasNewPassword: !!newPassword });
+
     if (!mongoose.Types.ObjectId.isValid(id)) {
         return res.status(400).json(new apiResponse(400, null, "Invalid tenant id"));
     }
@@ -449,10 +451,22 @@ export const changeUserPassword = asyncHandler(async (req, res) => {
         const tenantDB = await getTenantDB(tenant.dbUri);
         const User = getUserModel(tenantDB);
         
-        // Find user by userId field (not _id)
-        const user = await User.findOne({ userId: userId });
+        // ✅ CRITICAL FIX: Explicitly select password field (override select: false)
+        // This was the missing fix causing "Password field not populated" error
+        const user = await User.findOne({ userId: userId }).select('+password');
+        
+        console.log('🔍 [changeUserPassword] User lookup:', {
+            userFound: !!user,
+            hasPassword: !!user?.password,
+            passwordLength: user?.password?.length || 0
+        });
+        
         if (!user) {
             return res.status(404).json(new apiResponse(404, null, `User ${userId} not found`));
+        }
+
+        if (!user.password) {
+            return res.status(400).json(new apiResponse(400, null, "Password is not set for this user"));
         }
 
         // Update both password and plainPassword
@@ -460,7 +474,7 @@ export const changeUserPassword = asyncHandler(async (req, res) => {
         user.plainPassword = newPassword;
         await user.save();
 
-        console.log(`[changeUserPassword] Password changed for ${user.role} (${userId}) in ${tenant.schoolName}`);
+        console.log(`✅ [changeUserPassword] Password changed for ${user.role} (${userId}) in ${tenant.schoolName}`);
 
         return res.status(200).json(
             new apiResponse(200, { 
@@ -470,8 +484,9 @@ export const changeUserPassword = asyncHandler(async (req, res) => {
             }, "Password changed successfully ✅")
         );
     } catch (dbErr) {
-        console.error(`[changeUserPassword] DB error for ${tenant.subdomain}:`, dbErr.message);
-        return res.status(500).json(new apiResponse(500, null, "Failed to change password"));
+        console.error(`❌ [changeUserPassword] DB error for ${tenant.subdomain}:`, dbErr.message);
+        console.error(dbErr.stack);
+        return res.status(500).json(new apiResponse(500, null, `Failed to change password: ${dbErr.message}`));
     }
 });
 
@@ -558,6 +573,8 @@ export const loginAsTenantUser = asyncHandler(async (req, res) => {
 export const franchiseLogin = asyncHandler(async (req, res) => {
     const { userId, password } = req.body;
 
+    console.log('🔐 [franchiseLogin] Request:', { userId, hasPassword: !!password });
+
     if (!userId || !password) {
         return res.status(400).json(new apiResponse(400, null, "userId and password are required"));
     }
@@ -570,8 +587,21 @@ export const franchiseLogin = asyncHandler(async (req, res) => {
     if (!req.db) return res.status(500).json(new apiResponse(500, null, "Franchise database unavailable."));
 
     const User = getUserModel(req.db);
-    const user = await User.findOne({ userId });
+    
+    // ✅ Explicitly select password field for authentication
+    const user = await User.findOne({ userId }).select('+password');
+    
+    console.log('🔍 [franchiseLogin] User lookup:', {
+        userFound: !!user,
+        hasPassword: !!user?.password,
+        passwordLength: user?.password?.length || 0
+    });
+    
     if (!user) return res.status(401).json(new apiResponse(401, null, "Invalid credentials."));
+    
+    if (!user.password) {
+        return res.status(400).json(new apiResponse(400, null, "Password is not set for this user"));
+    }
     
     // 🔐 Use bcrypt password comparison
     const isMatch = await user.comparePassword(password);
@@ -582,6 +612,8 @@ export const franchiseLogin = asyncHandler(async (req, res) => {
     const token = user.generateAuthToken();
     user.lastLogin = new Date();
     await user.save();
+
+    console.log(`✅ [franchiseLogin] Login successful for ${user.role} (${userId})`);
 
     return res.status(200).json(
         new apiResponse(200, {

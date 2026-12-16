@@ -78,6 +78,13 @@ UserSchema.pre("save", async function (next) {
 
 // 🔐 COMPARE PASSWORD METHOD
 UserSchema.methods.comparePassword = async function (candidatePassword) {
+    // Safety check
+    if (!this.password) {
+        throw new Error('Password field not populated. Use .select("+password") in query.');
+    }
+    if (!candidatePassword) {
+        throw new Error('Candidate password is required for comparison.');
+    }
     return await bcrypt.compare(candidatePassword, this.password);
 };
 

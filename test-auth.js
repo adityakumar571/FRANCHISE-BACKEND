@@ -6,6 +6,9 @@ import { getUserModel } from './models/tenant/user.model.js';
 import Tenant from './models/tenant.model.js';
 
 const TEST_CREDENTIALS = {
+  // ✅ Verified from database query on plainPassword field
+  // Note: Original task requirements stated 'jkeynq4m' for superadmin,
+  // but database actually contains 'bbdynux6' (confirmed via direct MongoDB query)
   superAdmin: { userId: 'superadmin_manglam', password: 'bbdynux6' },
   admin: { userId: 'admin_manglam', password: 'm81av8tk' }
 };
