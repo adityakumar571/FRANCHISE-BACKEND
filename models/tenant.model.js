@@ -192,7 +192,7 @@ const tenantSchema = new mongoose.Schema(
     { timestamps: true }
 );
 
-// Hash password before save — sirf tab jab portalPassword actually change hua ho
+// Hash password before save — only when portalPassword actually changed
 tenantSchema.pre("save", async function (next) {
     if (!this.isModified("portalPassword")) return next();
     if (!this.portalPassword) return next();

@@ -11,6 +11,7 @@ import { getNotificationModel } from '../../../models/tenant/Notification.model.
 import { getRackModel } from '../../../models/tenant/franchise/Rack.model.js';
 import { getMedicineModel } from '../../../models/tenant/franchise/Medicine.model.js';
 import { escapeRegex } from '../../../utils/wholesalePricing.js';
+import { getPagination, paginationMeta } from '../../../utils/pagination.js';
 
 // ════ STAFF ════════════════════════════════════════════════════════════════════
 
@@ -88,10 +89,14 @@ export const markAttendance = asyncHandler(async (req, res) => {
 // ════ B2B ORDERS ═══════════════════════════════════════════════════════════════
 
 export const getB2BOrders = asyncHandler(async (req, res) => {
-  const { status = '', page = 1, limit = 20 } = req.query;
+  const { status = '', page = 1, limit = 20, search = '' } = req.query;
   const B2B = getB2BOrderModel(req.db);
   const filter = {};
   if (status) filter.orderStatus = status;
+  if (search) filter.$or = [
+    { orderId:      new RegExp(escapeRegex(search), 'i') },
+    { supplierName: new RegExp(escapeRegex(search), 'i') },
+  ];
   const skip = (Number(page) - 1) * Number(limit);
   const [orders, total] = await Promise.all([
     B2B.find(filter).sort({ orderDate: -1 }).skip(skip).limit(Number(limit)).lean(),
@@ -336,21 +341,30 @@ export const updatePreferences = asyncHandler(async (req, res) => {
 // ════ SUPPORT ═════════════════════════════════════════════════════════════════
 
 export const getSupportTickets = asyncHandler(async (req, res) => {
-  const { search = '', page = 1, limit = 20 } = req.query;
+  const { search = '', status = '' } = req.query;
   const Ticket = getSupportTicketModel(req.db);
   const filter = {};
   if (search) filter.$or = [{ subject: new RegExp(escapeRegex(search), 'i') }, { ticketId: new RegExp(escapeRegex(search), 'i') }];
-  const skip = (Number(page) - 1) * Number(limit);
-  const [tickets, total] = await Promise.all([
-    Ticket.find(filter).sort({ createdAt: -1 }).skip(skip).limit(Number(limit)).lean(),
+  if (status && status !== 'All') filter.status = status;
+  const pg = getPagination(req.query, { defaultLimit: 20, force: true });
+  const [tickets, total, byStatus] = await Promise.all([
+    Ticket.find(filter).sort({ createdAt: -1, _id: -1 }).skip(pg.skip).limit(pg.limit).lean(),
     Ticket.countDocuments(filter),
+    Ticket.aggregate([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
   ]);
+  const st = Object.fromEntries(byStatus.map(x => [x._id, x.n]));
+  const stats = {
+    total: byStatus.reduce((acc, x) => acc + x.n, 0),
+    open: st.Open || 0, inProgress: st['In Progress'] || 0, resolved: st.Resolved || 0, closed: st.Closed || 0,
+  };
   return res.status(200).json(new apiResponse(200, {
     tickets: tickets.map(t => ({
       _id: t._id, ticketId: t.ticketId, subject: t.subject, category: t.category,
-      priority: t.priority, status: t.status, updatedAt: new Date(t.updatedAt).toLocaleDateString('en-IN'),
+      priority: t.priority, status: t.status, updatedAt: new Date(t.updatedAt).toLocaleDateString('en-IN'), updatedAtISO: t.updatedAt,
     })),
-    total, totalPages: Math.ceil(total / Number(limit)),
+    total, totalPages: Math.ceil(total / pg.limit) || 1,
+    pagination: paginationMeta(pg, total),
+    stats,
   }, 'Tickets fetched'));
 });
 
@@ -451,34 +465,55 @@ export const updateLayoutRack = asyncHandler(async (req, res) => {
 // List attendance records for a specific date (date-based lookup)
 export const getStaffAttendanceByDate = asyncHandler(async (req, res) => {
   const Staff = getFranchiseStaffModel(req.db);
-  const { date, dept = '' } = req.query;
+  const { date, dept = '', search = '', status = '' } = req.query;
 
-  const filter = {};
-  if (dept) filter.department = new RegExp(dept, 'i');
+  const base = {};
+  if (dept) base.department = new RegExp(escapeRegex(String(dept)), 'i');
 
-  // If no date param, return today's attendance summary
-  const staff = await Staff.find(filter).lean();
-
+  // summary counts (for the whole staff, before search/status filter)
+  const counts = await Staff.aggregate([
+    { $match: base },
+    { $group: { _id: '$attendance', n: { $sum: 1 } } },
+  ]);
+  const c = Object.fromEntries(counts.map(x => [x._id || 'Present', x.n]));
   const summary = {
     date: date || new Date().toISOString().split('T')[0],
-    total: staff.length,
-    present: staff.filter(s => s.attendance === 'Present').length,
-    absent: staff.filter(s => s.attendance === 'Absent').length,
-    late: staff.filter(s => s.attendance === 'Late').length,
-    onLeave: staff.filter(s => s.attendance === 'Leave').length,
+    total: counts.reduce((a, x) => a + x.n, 0),
+    present: c.Present || 0,
+    absent: c.Absent || 0,
+    late: c.Late || 0,
+    onLeave: (c.Leave || 0) + (c['Half Day'] || 0),
   };
 
-  return res.status(200).json(new apiResponse(200, {
-    ...summary,
-    records: staff.map(s => ({
-      _id: s._id,
-      staffId: s.staffId,
-      name: s.name,
-      role: s.role,
-      department: s.department,
-      shift: s.shift,
-      attendance: s.attendance,
-      isActive: s.isActive,
-    })),
-  }, 'Attendance fetched'));
+  const filter = { ...base };
+  if (search) {
+    const rx = new RegExp(escapeRegex(String(search).trim()), 'i');
+    filter.$or = [{ name: rx }, { role: rx }, { staffId: rx }];
+  }
+  if (status && status !== 'All') {
+    filter.attendance = status === 'Leave' ? { $in: ['Leave', 'Half Day'] } : status;
+  }
+
+  const pg = getPagination(req.query, { defaultLimit: 20 });
+  let q = Staff.find(filter).sort({ name: 1, _id: 1 });
+  if (pg.enabled) q = q.skip(pg.skip).limit(pg.limit);
+  const [staff, total] = await Promise.all([q.lean(), Staff.countDocuments(filter)]);
+
+  return res.status(200).json({
+    ...new apiResponse(200, {
+      ...summary,
+      records: staff.map(s => ({
+        _id: s._id,
+        staffId: s.staffId,
+        name: s.name,
+        role: s.role,
+        department: s.department,
+        shift: s.shift,
+        attendance: s.attendance,
+        status: s.attendance === 'Half Day' ? 'Leave' : s.attendance,
+        isActive: s.isActive,
+      })),
+    }, 'Attendance fetched'),
+    pagination: paginationMeta(pg, total),
+  });
 });

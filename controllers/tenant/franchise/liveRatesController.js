@@ -12,6 +12,7 @@
 import mongoose from "mongoose";
 import { asyncHandler } from "../../../utils/asyncHandler.js";
 import { apiResponse } from "../../../utils/apiResponse.js";
+import { paginateArray } from "../../../utils/pagination.js";
 import { getPurchaseOrderModel } from "../../../models/tenant/franchise/PurchaseOrder.model.js";
 import { getPurchaseReturnModel } from "../../../models/tenant/franchise/PurchaseReturn.model.js";
 import Supplier from "../../../models/Supplier.model.js";
@@ -337,9 +338,11 @@ export const getBestDeal = asyncHandler(async (req, res) => {
 
 // ── GET /api/franchise/live-rates/supplier-stock?supplierId=&medicine= ──────
 export const getSupplierStock = asyncHandler(async (req, res) => {
-  const { supplierId = "", medicine = "", limit = 200 } = req.query;
-  const rows = await fetchSupplierRows({ q: medicine, supplierId, limit: Math.min(500, Number(limit) || 200) });
-  const result = rows
+  const { supplierId = "", medicine = "", search = "", stockFilter = "all" } = req.query;
+  // with ?page= the `limit` query is the page size, so the source cap is fixed here
+  const cap = req.query.page !== undefined ? 500 : Math.min(500, Number(req.query.limit) || 200);
+  const rows = await fetchSupplierRows({ q: medicine, supplierId, limit: cap });
+  const all = rows
     .map((r) => ({
       ...offerShape(r),
       supplier: r.supplierName,
@@ -347,12 +350,31 @@ export const getSupplierStock = asyncHandler(async (req, res) => {
       isAvailable: true,
     }))
     .sort((a, b) => String(a.medicine).localeCompare(String(b.medicine)));
-  return res.status(200).json(new apiResponse(200, result, "Supplier stock fetched"));
+
+  const stockOf = (x) => Number(x.stock) || 0;
+  const statusOf = (x) => (stockOf(x) === 0 ? "outOfStock" : stockOf(x) <= 20 ? "lowStock" : "inStock");
+  const q = String(search).toLowerCase();
+  const filtered = all.filter((x) =>
+    (!q || [x.medicine, x.supplier, x.strength].some((v) => String(v || "").toLowerCase().includes(q))) &&
+    (stockFilter === "all" || statusOf(x) === stockFilter));
+
+  // Paginates only when ?page= is sent; `data` stays an array either way
+  const { rows: pageRows, pagination } = paginateArray(filtered, req.query);
+  return res.status(200).json({
+    ...new apiResponse(200, pageRows, "Supplier stock fetched"),
+    pagination,
+    stats: {
+      total: all.length,
+      inStock: all.filter((x) => statusOf(x) === "inStock").length,
+      lowStock: all.filter((x) => statusOf(x) === "lowStock").length,
+      outOfStock: all.filter((x) => statusOf(x) === "outOfStock").length,
+    },
+  });
 });
 
 // ── GET /api/franchise/live-rates/schemes?medicine= ─────────────────────────
 export const getSchemes = asyncHandler(async (req, res) => {
-  const { medicine = "" } = req.query;
+  const { medicine = "", search = "", sortBy = "" } = req.query;
   const rows = await fetchSupplierRows({
     q: medicine,
     extraMatch: { "medicines.scheme": { $exists: true, $nin: [null, "", "No Scheme", "none", "None"] } },
@@ -376,7 +398,21 @@ export const getSchemes = asyncHandler(async (req, res) => {
     })
     .sort((a, b) => a.netPrice - b.netPrice);
 
-  return res.status(200).json(new apiResponse(200, result, "Schemes fetched"));
+  const q = String(search).toLowerCase();
+  const filtered = result.filter((x) =>
+    !q || [x.supplier, x.medicine].some((v) => String(v || "").toLowerCase().includes(q)));
+  if (sortBy === "discount") filtered.sort((a, b) => (parseFloat(b.discount) || 0) - (parseFloat(a.discount) || 0));
+  if (sortBy === "netPrice") filtered.sort((a, b) => (a.netPrice || 0) - (b.netPrice || 0));
+  const bestValue = filtered.reduce((best, x) =>
+    (!best || (parseFloat(x.discount) || 0) > (parseFloat(best.discount) || 0) ? x : best), null);
+
+  // Paginates only when ?page= is sent; `data` stays an array either way
+  const { rows: pageRows, pagination } = paginateArray(filtered, req.query);
+  return res.status(200).json({
+    ...new apiResponse(200, pageRows, "Schemes fetched"),
+    pagination,
+    bestValue,
+  });
 });
 
 // ── GET /api/franchise/live-rates/supplier-ratings ──────────────────────────

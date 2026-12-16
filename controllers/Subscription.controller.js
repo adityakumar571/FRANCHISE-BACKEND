@@ -145,7 +145,7 @@ export const updatePlan = asyncHandler(async (req, res) => {
             .json(new apiResponse(400, null, "Invalid plan ID"));
     }
 
-    // planType aur pricingModel create ke baad change nahi hone chahiye
+    // planType and pricingModel must not change after creation
     const { planType, pricingModel, pricePerStudent, minStudents, ...safeBody } = req.body;
 
     const updatedPlan = await SubscriptionPlan.findByIdAndUpdate(

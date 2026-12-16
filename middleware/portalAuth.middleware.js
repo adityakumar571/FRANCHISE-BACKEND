@@ -19,6 +19,6 @@ export const verifyPortalJWT = asyncHandler(async (req, res, next) => {
         req.tenantId = decoded.tenantId;
         next();
     } catch {
-        return res.status(401).json(new apiResponse(401, null, "Token invalid ya expire ho gaya. Dobara login karo."));
+        return res.status(401).json(new apiResponse(401, null, "Token is invalid or has expired. Please log in again."));
     }
 });

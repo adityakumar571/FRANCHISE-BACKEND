@@ -13,7 +13,7 @@ export const sendFCMNotification = async (fcmToken, title, body, data = {}) => {
     try {
         const admin = getFirebaseAdmin();
 
-        // data object mein sab values string honi chahiye
+        // every value in the data object must be a string
         const stringData = {};
         for (const key in data) {
             stringData[key] = String(data[key]);

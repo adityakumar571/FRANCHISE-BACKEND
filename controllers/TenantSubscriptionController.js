@@ -11,13 +11,13 @@ import { escapeRegex } from '../utils/wholesalePricing.js';
 const isValidId = (id) => mongoose.Types.ObjectId.isValid(id);
 
 /**
- * effectiveAddonPrice — plan aur addon ki billing cycle mismatch handle karo
+ * effectiveAddonPrice — handles a billing-cycle mismatch between plan and addon
  *
  * Logic:
- *  - Plan: Yearly,  Addon: Monthly  → addon price × 12  (school ek saal ke liye monthly addon pay karti hai)
- *  - Plan: Monthly, Addon: Yearly   → addon price ÷ 12  (monthly installment mein yearly addon ka 1/12 hissa)
+ *  - Plan: Yearly,  Addon: Monthly  → addon price × 12  (the school pays the monthly addon for a whole year)
+ *  - Plan: Monthly, Addon: Yearly   → addon price ÷ 12  (each monthly installment carries 1/12 of the yearly addon)
  *  - Same cycle (both Monthly or both Yearly) → addon price as-is
- *  - billingCycle missing → Monthly assume karo (most addons Monthly hote hain)
+ *  - billingCycle missing → assume Monthly (most addons are Monthly)
  *
  * @param {number} addonPrice - addon ka unit price
  * @param {string} addonBillingCycle - "Monthly" | "Yearly" | undefined
@@ -659,9 +659,9 @@ export const addAddon = asyncHandler(async (req, res) => {
   );
   subscription.totalAmount = (subscription.currentPlan?.price || 0) + addonTotalPrice;
 
-  /* ── Yearly plan ke liye installments recalculate karo ──────────────────────
-     Addon add hone ke baad naye totalAmount se pending installments update karo.
-     Paid installments unchanged rehte hain — sirf PENDING/OVERDUE update hogi.
+  /* ── Recalculate installments for a yearly plan ─────────────────────────────
+     After adding an addon, update pending installments from the new totalAmount.
+     Paid installments stay unchanged — only PENDING/OVERDUE ones are updated.
   ─────────────────────────────────────────────────────────────────────────── */
   if (subscription.currentPlan?.billingCycle === "Yearly" && subscription.installments?.length) {
     const newTotalAmount   = subscription.totalAmount;
@@ -678,7 +678,7 @@ export const addAddon = asyncHandler(async (req, res) => {
 
       unpaidInsts.forEach((inst, idx) => {
         if (idx === unpaidInsts.length - 1) {
-          // Last unpaid installment mein rounding difference dal do
+          // put the rounding difference on the last unpaid installment
           inst.amount = remainingAmount - distributed;
         } else {
           inst.amount = newMonthlyAmt;
@@ -736,8 +736,8 @@ export const removeAddon = asyncHandler(async (req, res) => {
   );
   subscription.totalAmount = (subscription.currentPlan?.price || 0) + addonTotalPriceAfter;
 
-  /* ── Yearly plan ke liye installments recalculate karo ──────────────────────
-     Addon remove hone ke baad remaining unpaid installments update karo
+  /* ── Recalculate installments for a yearly plan ─────────────────────────────
+     After removing an addon, update the remaining unpaid installments
   ─────────────────────────────────────────────────────────────────────────── */
   if (subscription.currentPlan?.billingCycle === "Yearly" && subscription.installments?.length) {
     const newTotalAmount  = subscription.totalAmount;

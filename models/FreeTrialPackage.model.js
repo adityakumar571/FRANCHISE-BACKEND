@@ -3,14 +3,14 @@ import mongoose from "mongoose";
 /**
  * FreeTrialPackage
  *
- * Admin yahan se dynamic free trial packages manage karta hai.
- * Jab bhi koi school create hoti hai, system "isDefault: true" wala
- * active package use karta hai (hardcoded 30-day trial ki jagah).
+ * Admins manage dynamic free trial packages here.
+ * Whenever a school is created, the system uses the active package marked
+ * "isDefault: true" (instead of a hardcoded 30-day trial).
  *
  * Rules:
- *  - Sirf EK package isDefault: true ho sakta hai — pre-save hook enforce karega.
- *  - isActive: false packages assign nahi honge.
- *  - Admin "eligibleOnce: true" set kare toh ek user ko woh package sirf ek baar milega.
+ *  - Only ONE package can be isDefault: true — enforced by the pre-save hook.
+ *  - Packages with isActive: false are never assigned.
+ *  - If an admin sets "eligibleOnce: true", a user can get that package only once.
  */
 const FreeTrialPackageSchema = new mongoose.Schema(
     {

@@ -208,7 +208,7 @@ export const resetUserPassword = asyncHandler(async (req, res) => {
 export const getUserCredentials = asyncHandler(async (req, res) => {
   const User = getUserModel(req.db)
 
-  // +password explicitly select karo — default mein excluded hai
+  // explicitly select +password — it is excluded by default
   const user = await User.findById(req.params.id).select('+userId +password +name +role')
   if (!user) return res.status(404).json(new apiResponse(404, null, 'User not found'))
 

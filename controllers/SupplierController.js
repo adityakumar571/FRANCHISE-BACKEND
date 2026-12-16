@@ -3,6 +3,7 @@ import { validationResult } from 'express-validator'
 import { apiError } from '../utils/apiError.js'
 import { apiResponse } from '../utils/apiResponse.js'
 import { escapeRegex } from '../utils/wholesalePricing.js';
+import { paginateArray } from '../utils/pagination.js'
 
 class SupplierController {
   // Get all suppliers with pagination and filters (for Super Admin)
@@ -34,9 +35,10 @@ class SupplierController {
       if (businessType) query.businessType = businessType
 
       // Calculate pagination
-      const skip = (parseInt(page) - 1) * parseInt(limit)
+      const skip = (Math.max(1, parseInt(page) || 1) - 1) * (parseInt(limit) || 20)
       const sortDirection = sortOrder === 'desc' ? -1 : 1
-      const sort = { [sortBy]: sortDirection }
+      const SORTABLE = ['createdAt', 'updatedAt', 'companyName', 'contactPerson', 'status', 'email']
+      const sort = { [SORTABLE.includes(sortBy) ? sortBy : 'createdAt']: sortDirection, _id: sortDirection }
 
       // Execute query
       const [suppliers, totalCount] = await Promise.all([
@@ -68,6 +70,32 @@ class SupplierController {
   }
 
   // Get supplier by ID with medicines
+  // Paginated medicines of one supplier (Super Admin) — ?page=&limit=&search=
+  async getSupplierMedicines(req, res) {
+    try {
+      const supplier = await Supplier.findById(req.params.supplierId).select('companyName medicines').lean()
+      if (!supplier) return apiError(res, 404, false, 'Supplier not found')
+
+      let list = [...(supplier.medicines || [])]
+      const search = String(req.query.search || '').trim()
+      if (search) {
+        const rx = new RegExp(escapeRegex(search), 'i')
+        list = list.filter(m => rx.test(m.name || '') || rx.test(m.genericName || '') || rx.test(m.manufacturer || ''))
+      }
+      list.reverse() // newest first
+
+      const { rows, pagination } = paginateArray(list, req.query, { force: true, defaultLimit: 20 })
+      return res.status(200).json({
+        ...new apiResponse(200, rows, 'Supplier medicines fetched successfully'),
+        pagination,
+        totalMedicines: (supplier.medicines || []).length,
+      })
+    } catch (error) {
+      console.error('Get supplier medicines error:', error)
+      return apiError(res, 500, false, 'Failed to fetch supplier medicines', error.message)
+    }
+  }
+
   async getSupplierById(req, res) {
     try {
       // Handle both :id and :supplierId params

@@ -122,12 +122,66 @@ export const getPurchaseDashboard = asyncHandler(async (req, res) => {
     supplier = '',
     payment_mode = '',
     status: statusFilter = '',
+    quick = '',
+    invoicesOnly = '',
     page = 1,
     limit = 20,
   } = req.query;
 
   // ── 1. Date range ──
   const { start, end, view: resolvedView } = buildDateRange(view, dateParam);
+
+  // ── Invoice list with filters & pagination (also served alone via ?invoicesOnly=true) ──
+  const loadInvoices = async () => {
+    const invoiceFilter = { billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } };
+    if (search)       invoiceFilter.$or = [{ billNo: new RegExp(escapeRegex(search), 'i') }, { supplierName: new RegExp(escapeRegex(search), 'i') }];
+    if (supplier)     invoiceFilter.supplierName  = new RegExp(`^${escapeRegex(supplier)}$`, 'i');
+    if (payment_mode) invoiceFilter.paymentMode   = payment_mode;
+    if (statusFilter) invoiceFilter.status        = statusFilter;
+    if (quick === 'Paid')   invoiceFilter.status = 'Paid';
+    if (quick === 'Unpaid') invoiceFilter.status = { $nin: ['Paid', 'Cancelled'] };
+    if (['Cash', 'UPI', 'Credit'].includes(quick)) invoiceFilter.paymentMode = quick;
+
+    const skip = (Number(page) - 1) * Number(limit);
+    const [invoices, invoiceTotal, sums] = await Promise.all([
+      PurchaseInvoice.find(invoiceFilter).sort({ billDate: -1, _id: -1 }).skip(skip).limit(Number(limit)).lean(),
+      PurchaseInvoice.countDocuments(invoiceFilter),
+      PurchaseInvoice.aggregate([
+        { $match: invoiceFilter },
+        { $group: { _id: null, gross: { $sum: '$subtotal' }, disc: { $sum: '$discountAmt' }, tax: { $sum: '$gstAmt' }, net: { $sum: '$totalAmt' } } },
+      ]),
+    ]);
+
+    const formattedInvoices = invoices.map((inv, idx) => ({
+      _id:      inv._id,
+      sno:      skip + idx + 1,
+      no:       inv.billNo,
+      date:     new Date(inv.billDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
+      supplier: inv.supplierName || '—',
+      mode:     inv.paymentMode,
+      items:    inv.items?.length || 0,
+      gross:    inv.subtotal    || 0,
+      disc:     inv.discountAmt || 0,
+      tax:      inv.gstAmt      || 0,
+      net:      inv.totalAmt    || 0,
+      paid:     inv.paidAmt     || 0,
+      due:      (inv.totalAmt || 0) - (inv.paidAmt || 0),
+      status:   inv.status,
+    }));
+    const pagination = {
+      total:       invoiceTotal,
+      totalPages:  Math.max(1, Math.ceil(invoiceTotal / Number(limit))),
+      currentPage: Number(page),
+      limit:       Number(limit),
+    };
+    const invoiceTotals = { gross: sums[0]?.gross || 0, disc: sums[0]?.disc || 0, tax: sums[0]?.tax || 0, net: sums[0]?.net || 0 };
+    return { formattedInvoices, pagination, invoiceTotals };
+  };
+
+  if (invoicesOnly === 'true') {
+    const { formattedInvoices, pagination, invoiceTotals } = await loadInvoices();
+    return res.status(200).json(new apiResponse(200, { invoices: formattedInvoices, pagination, invoiceTotals }, 'Purchase invoices fetched'));
+  }
 
   // ── 2. KPIs for selected range ──
   const [kpiAgg, paymentAgg, topItems] = await Promise.all([
@@ -219,34 +273,7 @@ export const getPurchaseDashboard = asyncHandler(async (req, res) => {
   };
 
   // ── 6. Invoice list with filters & pagination ──
-  const invoiceFilter = { billDate: { $gte: start, $lte: end }, status: { $ne: 'Cancelled' } };
-  if (search)       invoiceFilter.$or = [{ billNo: new RegExp(escapeRegex(search), 'i') }, { supplierName: new RegExp(escapeRegex(search), 'i') }];
-  if (supplier)     invoiceFilter.supplierName  = new RegExp(supplier, 'i');
-  if (payment_mode) invoiceFilter.paymentMode   = payment_mode;
-  if (statusFilter) invoiceFilter.status        = statusFilter;
-
-  const skip = (Number(page) - 1) * Number(limit);
-  const [invoices, invoiceTotal] = await Promise.all([
-    PurchaseInvoice.find(invoiceFilter).sort({ billDate: -1 }).skip(skip).limit(Number(limit)).lean(),
-    PurchaseInvoice.countDocuments(invoiceFilter),
-  ]);
-
-  const formattedInvoices = invoices.map((inv, idx) => ({
-    _id:      inv._id,
-    sno:      skip + idx + 1,
-    no:       inv.billNo,
-    date:     new Date(inv.billDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
-    supplier: inv.supplierName || '—',
-    mode:     inv.paymentMode,
-    items:    inv.items?.length || 0,
-    gross:    inv.subtotal    || 0,
-    disc:     inv.discountAmt || 0,
-    tax:      inv.gstAmt      || 0,
-    net:      inv.totalAmt    || 0,
-    paid:     inv.paidAmt     || 0,
-    due:      (inv.totalAmt || 0) - (inv.paidAmt || 0),
-    status:   inv.status,
-  }));
+  const { formattedInvoices, pagination: invoicePagination, invoiceTotals } = await loadInvoices();
 
   // ── 7. Supplier list for dropdown filter ──
   const supplierList = supplierAgg
@@ -299,12 +326,8 @@ export const getPurchaseDashboard = asyncHandler(async (req, res) => {
 
     // Invoice list table
     invoices: formattedInvoices,
-    pagination: {
-      total:       invoiceTotal,
-      totalPages:  Math.ceil(invoiceTotal / Number(limit)),
-      currentPage: Number(page),
-      limit:       Number(limit),
-    },
+    pagination: invoicePagination,
+    invoiceTotals,
 
     // For filter dropdowns
     supplierList,
@@ -383,27 +406,44 @@ export const getPurchaseTopItems = asyncHandler(async (req, res) => {
 // GET /api/franchise/purchase-orders?search=&status=&page=
 // ────────────────────────────────────────────────────────────────────────────
 export const getPurchaseOrders = asyncHandler(async (req, res) => {
-  const { search = '', status = '', page = 1, limit = 20 } = req.query;
+  const { search = '', status = '', source = '', page = 1, limit = 20, withStats = '' } = req.query;
   const PurchaseOrder = getPurchaseOrderModel(req.db);
 
-  const filter = {};
-  if (search) filter.$or = [{ poNo: new RegExp(escapeRegex(search), 'i') }, { supplier: new RegExp(escapeRegex(search), 'i') }];
-  if (status) filter.status = status;
+  const baseFilter = {};
+  if (search) baseFilter.$or = [{ poNo: new RegExp(escapeRegex(search), 'i') }, { supplier: new RegExp(escapeRegex(search), 'i') }];
+  // purchase_module also covers legacy orders saved before `source` existed
+  if (source === 'live_rates_module') baseFilter.source = 'live_rates_module';
+  if (source === 'purchase_module') baseFilter.source = { $ne: 'live_rates_module' };
+  const filter = { ...baseFilter };
+  if (status) filter.status = new RegExp(`^${escapeRegex(status)}$`, 'i');
 
   const skip = (Number(page) - 1) * Number(limit);
 
-  // Fetch orders without sorting first (avoid sort errors on undefined dates)
+  // Sort in the query so skip/limit return the newest orders first
+  // (sorting only the fetched page put arbitrary orders on page 1).
   const [orders, total] = await Promise.all([
-    PurchaseOrder.find(filter).skip(skip).limit(Number(limit)).lean(),
+    PurchaseOrder.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(Number(limit)).lean(),
     PurchaseOrder.countDocuments(filter),
   ]);
 
-  // Sort in-memory to handle missing dates
-  orders.sort((a, b) => {
-    const dateA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-    const dateB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-    return (isNaN(dateB) ? 0 : dateB) - (isNaN(dateA) ? 0 : dateA);
-  });
+  let stats;
+  if (withStats === 'true') {
+    const statsFilter = { ...baseFilter };
+    delete statsFilter.source;
+    const [bySource, byStatus] = await Promise.all([
+      PurchaseOrder.aggregate([{ $match: statsFilter }, { $group: { _id: { $cond: [{ $eq: ['$source', 'live_rates_module'] }, 'live_rates_module', 'purchase_module'] }, n: { $sum: 1 } } }]),
+      PurchaseOrder.aggregate([{ $match: statsFilter }, { $group: { _id: { $toLower: { $ifNull: ['$status', 'pending'] } }, n: { $sum: 1 } } }]),
+    ]);
+    const src = (k) => bySource.find(b => b._id === k)?.n || 0;
+    const st = (...ks) => byStatus.filter(b => ks.includes(b._id)).reduce((a, b) => a + b.n, 0);
+    stats = {
+      total: src('purchase_module') + src('live_rates_module'),
+      purchase: src('purchase_module'),
+      liveRates: src('live_rates_module'),
+      pending: st('pending', 'draft'),
+      completed: st('completed', 'delivered'),
+    };
+  }
 
   // Safe date formatting helper
   const formatDate = (date) => {
@@ -424,14 +464,16 @@ export const getPurchaseOrders = asyncHandler(async (req, res) => {
     items: o.items?.length || 0,
     totalAmount: o.totalAmount || 0,
     status: o.status || 'pending',
+    source: o.source === 'live_rates_module' ? 'live_rates_module' : 'purchase_module',
     createdAt: formatDate(o.createdAt),
     expectedDate: formatDate(o.expectedDate),
   }));
 
   return res.status(200).json(new apiResponse(200, {
     orders: result, total,
-    totalPages: Math.ceil(total / Number(limit)),
+    totalPages: Math.max(1, Math.ceil(total / Number(limit))),
     currentPage: Number(page),
+    ...(stats ? { stats } : {}),
   }, 'Purchase orders fetched'));
 });
 
@@ -1463,13 +1505,15 @@ export const createPurchaseReturn = asyncHandler(async (req, res) => {
 // ── GET /api/franchise/purchase/supplier-ledger?supplierId=&from=&to=&page=&limit=
 // Returns all suppliers with GRN and Purchase Returns transactions
 export const getPurchaseSupplierLedger = asyncHandler(async (req, res) => {
-  const { supplierId, from, to, page = 1, limit = 20 } = req.query;
+  const { supplierId, from, to, page = 1, limit = 20, ledgerPage = 1, ledgerLimit = 20 } = req.query;
   const GRN = getGRNModel(req.db);
   const PurchaseReturn = getPurchaseReturnModel(req.db);
   const Supplier = getSupplierModel(req.db);
 
+  // exact (case-insensitive) supplier match; escaped so names like "A (B)" don't break the regex
+  const supplierRx = supplierId ? new RegExp(`^\\s*${escapeRegex(String(supplierId).trim())}\\s*$`, 'i') : null;
   const filter = {};
-  if (supplierId) filter.supplier = new RegExp(supplierId, 'i');
+  if (supplierRx) filter.supplier = supplierRx;
   if (from || to) {
     filter.createdAt = {};
     if (from) { const d = new Date(from); d.setHours(0, 0, 0, 0); filter.createdAt.$gte = d; }
@@ -1529,8 +1573,8 @@ export const getPurchaseSupplierLedger = asyncHandler(async (req, res) => {
   // Get detailed transactions for selected supplier (if provided)
   let ledgerEntries = [];
   if (supplierId) {
-    const grnTransactions = await GRN.find({ supplier: new RegExp(supplierId, 'i') }).sort({ createdAt: -1 }).lean();
-    const returnTransactions = await PurchaseReturn.find({ supplier: new RegExp(supplierId, 'i') }).sort({ createdAt: -1 }).lean();
+    const grnTransactions = await GRN.find({ supplier: supplierRx }).sort({ createdAt: -1 }).lean();
+    const returnTransactions = await PurchaseReturn.find({ supplier: supplierRx }).sort({ createdAt: -1 }).lean();
 
     ledgerEntries = [
       ...grnTransactions.map(g => ({
@@ -1551,22 +1595,27 @@ export const getPurchaseSupplierLedger = asyncHandler(async (req, res) => {
         balance: 0,
         _id: r._id,
       }))
-    ].sort((a, b) => new Date(b.date) - new Date(a.date));
+    ].sort((a, b) => new Date(a.date) - new Date(b.date));
 
-    // Calculate running balance
+    // Running balance must accumulate oldest → newest; the list is then shown newest first
     let balance = 0;
     ledgerEntries.forEach(entry => {
       balance += (entry.debit || 0) - (entry.credit || 0);
       entry.balance = balance;
     });
+    ledgerEntries.reverse();
   }
+  const ledgerTotal = ledgerEntries.length;
+  const lSkip = (Math.max(1, Number(ledgerPage)) - 1) * Number(ledgerLimit);
 
   return res.status(200).json(new apiResponse(200, {
     suppliers: paginatedSuppliers,
     total,
     totalPages: Math.ceil(total / Number(limit)),
     currentPage: Number(page),
-    ledger: ledgerEntries,
+    ledger: ledgerEntries.slice(lSkip, lSkip + Number(ledgerLimit)),
+    ledgerTotal,
+    ledgerTotalPages: Math.max(1, Math.ceil(ledgerTotal / Number(ledgerLimit))),
     summary: {
       totalSuppliers: total,
       totalOutstanding: suppliers.reduce((s, sup) => s + sup.outstanding, 0),

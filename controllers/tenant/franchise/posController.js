@@ -1,4 +1,5 @@
 /* eslint-disable */
+import { getPagination, paginationMeta } from '../../../utils/pagination.js';
 import { asyncHandler } from '../../../utils/asyncHandler.js';
 import { apiResponse } from '../../../utils/apiResponse.js';
 import { getMedicineModel } from '../../../models/tenant/franchise/Medicine.model.js';
@@ -21,8 +22,8 @@ import { getFranchiseSettingsModel } from '../../../models/tenant/franchise/Fran
 import Tenant from '../../../models/tenant.model.js';
 import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
-// Per-medicine GST% — source of truth Medicine master hai (Excel GST% / Add Medicine).
-// Legacy docs mein gstPercent missing ho to gst string ("12%") se, phir default 12 se lo.
+// Per-medicine GST% — the Medicine master is the source of truth (Excel GST% / Add Medicine).
+// If legacy docs have no gstPercent, read the gst string ("12%"), then fall back to 12.
 const medicineGstPct = (m) => {
   if (m?.gstPercent !== null && m?.gstPercent !== undefined && m?.gstPercent !== '') {
     const n = Number(m.gstPercent);
@@ -264,7 +265,15 @@ export const addCustomer = asyncHandler(async (req, res) => {
 export const getHoldBills = asyncHandler(async (req, res) => {
   const HoldBill = getHoldBillModel(req.db);
 
-  const bills = await HoldBill.find({ isActive: true }).sort({ createdAt: -1 }).lean();
+  // Paginates only when ?page= is sent; the POS screens' hold-bill pickers still get every bill
+  const pg = getPagination(req.query);
+  const filter = { isActive: true };
+  let q = HoldBill.find(filter).sort({ createdAt: -1 });
+  if (pg.enabled) q = q.skip(pg.skip).limit(pg.limit);
+  const [bills, total] = await Promise.all([
+    q.lean(),
+    pg.enabled ? HoldBill.countDocuments(filter) : null,
+  ]);
 
   const result = bills.map(b => ({
     id:           b._id.toString(),
@@ -276,7 +285,10 @@ export const getHoldBills = asyncHandler(async (req, res) => {
     note:         b.note,
   }));
 
-  return res.status(200).json(new apiResponse(200, result, 'Hold bills fetched'));
+  return res.status(200).json({
+    ...new apiResponse(200, result, 'Hold bills fetched'),
+    pagination: paginationMeta(pg, total ?? result.length),
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -354,9 +366,9 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
   const MedicineBatch = getMedicineBatchModel(req.db);
   const Customer    = getCustomerModel(req.db);
 
-  // GST% / HSN source of truth = Medicine master. Item ka gstPct missing/zero
-  // hai (aur medicine ka rate > 0 hai) to master se bhar do — invoice hamesha
-  // usi medicine ke set GST% par banta hai, koi fixed rate nahi lagta.
+  // GST% / HSN source of truth = Medicine master. If an item's gstPct is missing/zero
+  // (and the medicine's rate is > 0), fill it from the master — the invoice is always
+  // built on that medicine's own GST%, never a fixed rate.
   let finalGstAmt = Number(gstAmt) || 0;
   let finalTotalAmt = Number(totalAmt) || 0;
   {
@@ -393,9 +405,9 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
     cashierName: 'Admin', status: 'Completed', notes,
   });
 
-  // Deduct stock — frontend ne jo batch select kiya hai WAHI pehle katega;
-  // qty us batch se zyada ho to baaki sabse purane (FIFO, earliest expiry) batches se kategi.
-  // Pehle selected batch ignore hokar hamesha oldest batch se kat raha tha.
+  // Deduct stock — the batch selected on the frontend is deducted FIRST;
+  // if qty exceeds that batch, the rest comes from the oldest (FIFO, earliest expiry) batches.
+  // Previously the selected batch was ignored and stock always came from the oldest batch.
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx];
     if (!item.medicineId) continue;
@@ -407,7 +419,7 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const batches = await MedicineBatch.find({ medicineId: item.medicineId, qty: { $gt: 0 }, isActive: true })
       .sort({ expiryDate: 1 }).lean();
-    // Expired batches kabhi sell nahi hote — FIFO sirf usable batches par
+    // expired batches are never sold — FIFO only over usable batches
     let ordered = batches.filter((b) => !b.expiryDate || new Date(b.expiryDate) >= today);
     if (item.batchId && String(item.batchId) !== String(item.medicineId)) {
       const sel = ordered.find((b) => String(b._id) === String(item.batchId));
@@ -425,8 +437,8 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
     }
 
     if (deducted.length) {
-      // Embedded batches (Medicine.batches[].availableQty) bhi sync karo,
-      // warna agle save par currentStock purane embedded stock se wapas ban jayega
+      // also sync embedded batches (Medicine.batches[].availableQty),
+      // otherwise the next save rebuilds currentStock from the old embedded stock
       try {
         const medDoc = await Medicine.findById(item.medicineId);
         if (medDoc && Array.isArray(medDoc.batches) && medDoc.batches.length) {
@@ -441,7 +453,7 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
       } catch (e) {
         console.error('[createSaleInvoice] embedded batch sync failed:', e.message);
       }
-      // Invoice par asal mein kata batch record karo (print/return ke liye sahi rahega)
+      // record the batch actually deducted on the invoice (keeps print/return correct)
       try {
         await SaleInvoice.updateOne(
           { _id: invoice._id },
@@ -991,24 +1003,43 @@ export const submitDayClosing = asyncHandler(async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GET /api/franchise/pos/invoices?page=&limit=&from=&to=&status=
-// List all sale invoices with pagination (for Billing history page)
 // ─────────────────────────────────────────────────────────────────────────────
-export const getPosInvoices = asyncHandler(async (req, res) => {
-  const { page = 1, limit = 20, from, to, status, search = '' } = req.query;
-  const SaleInvoice = getSaleInvoiceModel(req.db);
-
+// Shared filter for invoice/order lists: period (today|week|month), from/to, search
+// ─────────────────────────────────────────────────────────────────────────────
+const buildInvoiceListFilter = ({ period, from, to, search }) => {
   const filter = {};
-  if (status && status !== 'All') filter.status = status;
   if (search) filter.$or = [
     { invoiceNo:    new RegExp(escapeRegex(search), 'i') },
     { customerName: new RegExp(escapeRegex(search), 'i') },
+    { customerPhone: new RegExp(escapeRegex(search), 'i') },
   ];
   if (from || to) {
     filter.invoiceDate = {};
     if (from) { const d = new Date(from); d.setHours(0,0,0,0);  filter.invoiceDate.$gte = d; }
     if (to)   { const d = new Date(to);   d.setHours(23,59,59,999); filter.invoiceDate.$lte = d; }
+  } else if (period && period !== 'all') {
+    const start = new Date(); start.setHours(0,0,0,0);
+    if (period === 'week')  start.setDate(start.getDate() - 6);
+    if (period === 'month') start.setDate(1);
+    filter.invoiceDate = { $gte: start };
   }
+  return filter;
+};
+
+// GET /api/franchise/pos/invoices?page=&limit=&from=&to=&status=
+// List all sale invoices with pagination (for Billing history page)
+// ─────────────────────────────────────────────────────────────────────────────
+export const getPosInvoices = asyncHandler(async (req, res) => {
+  const { page = 1, limit = 20, from, to, status, search = '', period } = req.query;
+  const SaleInvoice = getSaleInvoiceModel(req.db);
+
+  const baseFilter = buildInvoiceListFilter({ period, from, to, search });
+  const filter = { ...baseFilter };
+  // Paid / Due / Partial are derived from amounts; the rest are stored statuses
+  if (status === 'Paid')         Object.assign(filter, { status: 'Completed', dueAmt: { $lte: 0 } });
+  else if (status === 'Due')     Object.assign(filter, { status: 'Completed', dueAmt: { $gt: 0 }, paidAmt: { $lte: 0 } });
+  else if (status === 'Partial') Object.assign(filter, { status: 'Completed', dueAmt: { $gt: 0 }, paidAmt: { $gt: 0 } });
+  else if (status && status !== 'All') filter.status = status;
 
   const skip = (Number(page) - 1) * Number(limit);
   const [invoices, total] = await Promise.all([
@@ -1017,9 +1048,22 @@ export const getPosInvoices = asyncHandler(async (req, res) => {
   ]);
 
   const todayStart = new Date(); todayStart.setHours(0,0,0,0);
-  const todaySales = await SaleInvoice.aggregate([
-    { $match: { invoiceDate: { $gte: todayStart }, status: { $ne: 'Cancelled' } } },
-    { $group: { _id: null, total: { $sum: '$totalAmt' }, count: { $sum: 1 } } },
+  const [todaySales, periodAgg] = await Promise.all([
+    SaleInvoice.aggregate([
+      { $match: { invoiceDate: { $gte: todayStart }, status: { $ne: 'Cancelled' } } },
+      { $group: { _id: null, total: { $sum: '$totalAmt' }, count: { $sum: 1 } } },
+    ]),
+    // KPI cards cover the whole period/search, not just the current page
+    SaleInvoice.aggregate([
+      { $match: { ...baseFilter, status: { $ne: 'Cancelled' } } },
+      { $group: {
+        _id: null,
+        count: { $sum: 1 },
+        sales: { $sum: '$totalAmt' },
+        collected: { $sum: { $cond: [{ $lte: [{ $ifNull: ['$dueAmt', 0] }, 0] }, '$totalAmt', 0] } },
+        due: { $sum: { $ifNull: ['$dueAmt', 0] } },
+      } },
+    ]),
   ]);
 
   return res.status(200).json(new apiResponse(200, {
@@ -1034,11 +1078,19 @@ export const getPosInvoices = asyncHandler(async (req, res) => {
       netAmt:       inv.netAmt   || inv.totalAmt,
       paymentMode:  inv.paymentMode || 'Cash',
       status:       inv.status || 'Completed',
+      paidAmt:      inv.paidAmt || 0,
+      dueAmt:       inv.dueAmt  || 0,
       items:        inv.items?.length || 0,
     })),
     total,
-    totalPages:  Math.ceil(total / Number(limit)),
+    totalPages:  Math.max(1, Math.ceil(total / Number(limit))),
     currentPage: Number(page),
+    summary: {
+      total:     periodAgg[0]?.count     || 0,
+      sales:     periodAgg[0]?.sales     || 0,
+      collected: periodAgg[0]?.collected || 0,
+      due:       periodAgg[0]?.due       || 0,
+    },
     todaySales:  todaySales[0]?.total || 0,
     todayCount:  todaySales[0]?.count || 0,
   }, 'Invoices fetched'));
@@ -1049,21 +1101,23 @@ export const getPosInvoices = asyncHandler(async (req, res) => {
 // List all orders (alias for invoices — used by Orders.jsx)
 // ─────────────────────────────────────────────────────────────────────────────
 export const getPosOrders = asyncHandler(async (req, res) => {
-  const { page = 1, limit = 20, status, search = '' } = req.query;
+  const { page = 1, limit = 20, status, search = '', period, from, to } = req.query;
   const SaleInvoice = getSaleInvoiceModel(req.db);
 
-  const filter = {};
+  const baseFilter = buildInvoiceListFilter({ period, from, to, search });
+  const filter = { ...baseFilter };
   if (status && status !== 'All') filter.status = status;
-  if (search) filter.$or = [
-    { invoiceNo:    new RegExp(escapeRegex(search), 'i') },
-    { customerName: new RegExp(escapeRegex(search), 'i') },
-  ];
 
   const skip = (Number(page) - 1) * Number(limit);
-  const [orders, total] = await Promise.all([
+  const [orders, total, byStatus] = await Promise.all([
     SaleInvoice.find(filter).sort({ invoiceDate: -1 }).skip(skip).limit(Number(limit)).lean(),
     SaleInvoice.countDocuments(filter),
+    SaleInvoice.aggregate([
+      { $match: baseFilter },
+      { $group: { _id: '$status', count: { $sum: 1 }, sales: { $sum: { $ifNull: ['$netAmt', '$totalAmt'] } } } },
+    ]),
   ]);
+  const countOf = (st) => byStatus.find(b => b._id === st)?.count || 0;
 
   return res.status(200).json(new apiResponse(200, {
     orders: orders.map(o => ({
@@ -1077,7 +1131,16 @@ export const getPosOrders = asyncHandler(async (req, res) => {
       items:        o.items?.length || 0,
     })),
     total,
-    totalPages: Math.ceil(total / Number(limit)),
+    totalPages: Math.max(1, Math.ceil(total / Number(limit))),
+    currentPage: Number(page),
+    summary: {
+      total:      byStatus.reduce((s, b) => s + b.count, 0),
+      completed:  countOf('Completed'),
+      held:       countOf('Held'),
+      cancelled:  countOf('Cancelled'),
+      returned:   countOf('Returned'),
+      totalSales: byStatus.filter(b => b._id !== 'Cancelled').reduce((s, b) => s + (b.sales || 0), 0),
+    },
   }, 'Orders fetched'));
 });
 

@@ -1,4 +1,4 @@
-﻿/* eslint-disable */
+/* eslint-disable */
 import { asyncHandler } from '../../../utils/asyncHandler.js';
 import { apiResponse } from '../../../utils/apiResponse.js';
 import { getCustomerModel } from '../../../models/tenant/franchise/Customer.model.js';
@@ -7,7 +7,7 @@ import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
 const TIER_COLORS = { Regular:'#6b7280', Silver:'#94a3b8', Gold:'#d97706', Platinum:'#7c3aed', Diamond:'#0891b2' };
 
-// â”€â”€ GET /api/franchise/customers
+// ── GET /api/franchise/customers
 export const getCustomers = asyncHandler(async (req, res) => {
   const { search = '', status = '', tier = '', page = 1, limit = 20 } = req.query;
   const Customer = getCustomerModel(req.db);
@@ -35,8 +35,10 @@ export const getCustomers = asyncHandler(async (req, res) => {
     customers: customers.map(c => ({
       _id: c._id, id: c.customerId, name: c.name, phone: c.phone, email: c.email,
       tier: c.tier, tierColor: TIER_COLORS[c.tier] || '#6b7280',
-      totalPurchase: `â‚¹${(c.totalPurchase || 0).toLocaleString('en-IN')}`,
-      due: c.dueAmount > 0 ? `â‚¹${c.dueAmount.toLocaleString('en-IN')}` : 'â‚¹0',
+      totalPurchase: `₹${Number(c.totalPurchase || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
+      due: Number(c.dueAmount || 0) > 0 ? `₹${Number(c.dueAmount).toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '₹0',
+      totalPurchaseAmount: Number(c.totalPurchase || 0),
+      dueAmount: Number(c.dueAmount || 0),
       walletBalance: c.walletBalance,
       loyaltyPoints: c.loyaltyPoints,
       status: c.isActive ? 'Active' : 'Inactive',
@@ -45,7 +47,7 @@ export const getCustomers = asyncHandler(async (req, res) => {
   }, 'Customers fetched'));
 });
 
-// â”€â”€ POST /api/franchise/customers
+// ── POST /api/franchise/customers
 export const createCustomer = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   const count    = await Customer.countDocuments();
@@ -53,7 +55,7 @@ export const createCustomer = asyncHandler(async (req, res) => {
   return res.status(201).json(new apiResponse(201, cust, 'Customer created'));
 });
 
-// â”€â”€ PUT /api/franchise/customers/:id
+// ── PUT /api/franchise/customers/:id
 export const updateCustomer = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   const cust     = await Customer.findByIdAndUpdate(req.params.id, req.body, { new: true });
@@ -61,7 +63,7 @@ export const updateCustomer = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, cust, 'Customer updated'));
 });
 
-// â”€â”€ GET /api/franchise/customers/:id
+// ── GET /api/franchise/customers/:id
 export const getCustomerById = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   const cust     = await Customer.findById(req.params.id).lean();
@@ -69,20 +71,22 @@ export const getCustomerById = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, cust, 'Customer fetched'));
 });
 
-// â”€â”€ DELETE /api/franchise/customers/:id
+// ── DELETE /api/franchise/customers/:id
 export const deleteCustomer = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   await Customer.findByIdAndDelete(req.params.id);
   return res.status(200).json(new apiResponse(200, null, 'Customer deleted'));
 });
 
-// â”€â”€ GET /api/franchise/customers/:id/purchases
+// ── GET /api/franchise/customers/:id/purchases
 export const getCustomerPurchases = asyncHandler(async (req, res) => {
-  const { page = 1, limit = 20 } = req.query;
+  const { page = 1, limit = 20, search = '' } = req.query;
   const SaleInvoice = getSaleInvoiceModel(req.db);
+  const filter = { customerId: req.params.id };
+  if (search) filter.invoiceNo = new RegExp(escapeRegex(search), 'i');
   const [invoices, total] = await Promise.all([
-    SaleInvoice.find({ customerId: req.params.id }).sort({ invoiceDate: -1 }).skip((Number(page)-1)*Number(limit)).limit(Number(limit)).lean(),
-    SaleInvoice.countDocuments({ customerId: req.params.id }),
+    SaleInvoice.find(filter).sort({ invoiceDate: -1 }).skip((Number(page)-1)*Number(limit)).limit(Number(limit)).lean(),
+    SaleInvoice.countDocuments(filter),
   ]);
   return res.status(200).json(new apiResponse(200, {
     purchases: invoices.map(i => ({
@@ -95,7 +99,7 @@ export const getCustomerPurchases = asyncHandler(async (req, res) => {
   }, 'Purchases fetched'));
 });
 
-// â”€â”€ GET /api/franchise/customers/:id/wallet
+// ── GET /api/franchise/customers/:id/wallet
 export const getCustomerWallet = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   const cust = await Customer.findById(req.params.id).lean();
@@ -107,7 +111,7 @@ export const getCustomerWallet = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, { balance: cust?.walletBalance || 0, transactions: MOCK_TX }, 'Wallet fetched'));
 });
 
-// â”€â”€ POST /api/franchise/customers/:id/wallet/topup
+// ── POST /api/franchise/customers/:id/wallet/topup
 export const walletTopup = asyncHandler(async (req, res) => {
   const { amount } = req.body;
   const Customer = getCustomerModel(req.db);
@@ -115,7 +119,7 @@ export const walletTopup = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, { balance: cust?.walletBalance }, 'Wallet topped up'));
 });
 
-// â”€â”€ GET /api/franchise/customers/:id/loyalty
+// ── GET /api/franchise/customers/:id/loyalty
 export const getLoyalty = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   const cust = await Customer.findById(req.params.id).lean();
@@ -127,7 +131,7 @@ export const getLoyalty = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, { points: cust?.loyaltyPoints || 0, history: MOCK_HIST }, 'Loyalty data fetched'));
 });
 
-// â”€â”€ POST /api/franchise/customers/:id/loyalty/redeem
+// ── POST /api/franchise/customers/:id/loyalty/redeem
 export const redeemLoyalty = asyncHandler(async (req, res) => {
   const { points } = req.body;
   const Customer   = getCustomerModel(req.db);
@@ -139,7 +143,7 @@ export const redeemLoyalty = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, { remainingPoints: cust.loyaltyPoints }, 'Points redeemed'));
 });
 
-// â”€â”€ GET /api/franchise/customers/:id/membership
+// ── GET /api/franchise/customers/:id/membership
 export const getMembership = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   const cust = await Customer.findById(req.params.id).lean();
@@ -151,7 +155,7 @@ export const getMembership = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, { currentTier: cust?.tier, plans: PLANS }, 'Membership fetched'));
 });
 
-// â”€â”€ POST /api/franchise/customers/:id/membership
+// ── POST /api/franchise/customers/:id/membership
 export const enrollMembership = asyncHandler(async (req, res) => {
   const { plan } = req.body;
   const Customer = getCustomerModel(req.db);
@@ -160,7 +164,7 @@ export const enrollMembership = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, { plan }, 'Membership enrolled'));
 });
 
-// â”€â”€ GET /api/franchise/customers/:id/reminders
+// ── GET /api/franchise/customers/:id/reminders
 export const getReminders = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   const cust = await Customer.findById(req.params.id).lean();
@@ -172,28 +176,28 @@ export const getReminders = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, REMINDERS, 'Reminders fetched'));
 });
 
-// â”€â”€ POST /api/franchise/customers/:id/reminders
+// ── POST /api/franchise/customers/:id/reminders
 export const addReminder = asyncHandler(async (req, res) => {
   return res.status(201).json(new apiResponse(201, req.body, 'Reminder added'));
 });
 
-// â”€â”€ PUT /api/franchise/customers/:id/reminders/:reminderId
+// ── PUT /api/franchise/customers/:id/reminders/:reminderId
 export const updateReminder = asyncHandler(async (req, res) => {
   return res.status(200).json(new apiResponse(200, req.body, 'Reminder updated'));
 });
 
-// â”€â”€ GET /api/franchise/customers/:id/carecoin
+// ── GET /api/franchise/customers/:id/carecoin
 export const getCareCoin = asyncHandler(async (req, res) => {
   const Customer = getCustomerModel(req.db);
   const cust = await Customer.findById(req.params.id).lean();
   const MOCK_TX = [
-    { date: new Date(Date.now()-1*86400000).toLocaleDateString('en-IN'), type: 'Earned',   coins: 50,  desc: 'Medicine purchase â‚¹500+' },
-    { date: new Date(Date.now()-5*86400000).toLocaleDateString('en-IN'), type: 'Redeemed', coins: -20, desc: 'Discount â‚¹20' },
+    { date: new Date(Date.now()-1*86400000).toLocaleDateString('en-IN'), type: 'Earned',   coins: 50,  desc: 'Medicine purchase ₹500+' },
+    { date: new Date(Date.now()-5*86400000).toLocaleDateString('en-IN'), type: 'Redeemed', coins: -20, desc: 'Discount ₹20' },
   ];
   return res.status(200).json(new apiResponse(200, { coins: cust?.careCoins || 0, transactions: MOCK_TX }, 'CareCoin data fetched'));
 });
 
-// â”€â”€ POST /api/franchise/customers/:id/carecoin/redeem
+// ── POST /api/franchise/customers/:id/carecoin/redeem
 export const redeemCareCoin = asyncHandler(async (req, res) => {
   const { coins, description = 'CareCoin redemption' } = req.body;
   if (!coins || coins <= 0) return res.status(400).json(new apiResponse(400, null, 'Invalid coins amount'));

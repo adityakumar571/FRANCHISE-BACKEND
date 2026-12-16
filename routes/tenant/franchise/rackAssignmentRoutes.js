@@ -4,6 +4,7 @@ import {
   getRacksByCounter,
   updateRackConfig,
   getRackAssignments,
+  getRackLayoutData,
   autoAssignMedicine,
   updateRackAssignment,
   deleteRackAssignment,
@@ -24,6 +25,7 @@ router.put('/rack-config', updateRackConfig);
 // ────────────────────────────────────────────────────────────────────────────
 // Rack Assignments
 // ────────────────────────────────────────────────────────────────────────────
+router.get('/rack-assignments/layout', getRackLayoutData);
 router.get('/rack-assignments', getRackAssignments);
 router.post('/rack-assignments/auto-assign', autoAssignMedicine);
 router.put('/rack-assignments/:id', updateRackAssignment);

@@ -1,7 +1,7 @@
 import Tenant from "../models/tenant.model.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 
-// In-memory tenant cache — DB pe har request pe query karne se bachata hai
+// In-memory tenant cache — avoids a DB query on every request
 // TTL: 5 minutes (300,000ms)
 const tenantCache = new Map();
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
@@ -24,7 +24,7 @@ export const tenantMiddleware = asyncHandler(async (req, res, next) => {
 
     const key = subdomain.toLowerCase().trim();
 
-    // Cache check — DB hit avoid karo
+    // Cache check — avoid a DB hit
     const cached = tenantCache.get(key);
     if (cached) {
         const isExpired = Date.now() - cached.cachedAt > CACHE_TTL;
@@ -36,21 +36,21 @@ export const tenantMiddleware = asyncHandler(async (req, res, next) => {
         tenantCache.delete(key);
     }
 
-    // DB se fetch karo aur cache mein store karo
+    // Fetch from the DB and store in the cache
     const tenant = await Tenant.findOne({ subdomain: key }).lean();
 
     if (!tenant || !tenant.isActive) {
         return res.status(404).json({ message: "Tenant not found" });
     }
 
-    // Cache mein store karo
+    // Store in the cache
     tenantCache.set(key, { tenant, cachedAt: Date.now() });
 
     req.tenant = tenant;
     next();
 });
 
-// Specific tenant ka cache invalidate karne ke liye (update/deactivate hone par)
+// Invalidate the cache for a specific tenant (on update/deactivate)
 export const invalidateTenantCache = (subdomain) => {
     if (subdomain) tenantCache.delete(subdomain.toLowerCase().trim());
 };

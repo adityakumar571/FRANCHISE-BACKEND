@@ -1,6 +1,8 @@
 import { asyncHandler } from '../../../utils/asyncHandler.js';
 import { apiResponse } from '../../../utils/apiResponse.js';
 import { getCounterModel } from '../../../models/tenant/franchise/Counter.model.js';
+import { getPagination, paginationMeta } from '../../../utils/pagination.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 import mongoose from 'mongoose';
 
 console.log('✅ counterController loaded');
@@ -14,16 +16,26 @@ export const getCounters = asyncHandler(async (req, res) => {
   
   try {
     const Counter = getCounterModel(req.db);
-    
-    const counters = await Counter.find({ isActive: true })
-      .sort({ code: 1 })
-      .lean();
+    const { search = '' } = req.query;
+    const filter = { isActive: true };
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), 'i');
+      filter.$or = [{ code: rx }, { name: rx }, { location: rx }];
+    }
 
-    console.log(`✅ Found ${counters.length} counters`);
-    
-    return res.status(200).json(
-      new apiResponse(200, counters, `${counters.length} counters fetched`)
-    );
+    // Paginates only when ?page= is sent; dropdowns calling without it still get every counter
+    const pg = getPagination(req.query);
+    let q = Counter.find(filter).sort({ code: 1 });
+    if (pg.enabled) q = q.skip(pg.skip).limit(pg.limit);
+    const [counters, total] = await Promise.all([
+      q.lean(),
+      pg.enabled ? Counter.countDocuments(filter) : null,
+    ]);
+
+    return res.status(200).json({
+      ...new apiResponse(200, counters, `${counters.length} counters fetched`),
+      pagination: paginationMeta(pg, total ?? counters.length),
+    });
   } catch (error) {
     console.error('❌ Error fetching counters:', error.message);
     throw error;

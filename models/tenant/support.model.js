@@ -11,7 +11,7 @@ const supportSchema = new mongoose.Schema(
         schoolId: {
             type: mongoose.Schema.Types.ObjectId,
             ref: "School",
-            required: false,  // tenant middleware se pehle mount hai, req.tenant available nahi
+            required: false,  // mounted before the tenant middleware, so req.tenant is not available
         },
 
         route: {

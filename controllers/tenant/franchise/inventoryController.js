@@ -8,6 +8,7 @@ import { getStockAdjustmentModel } from '../../../models/tenant/franchise/StockA
 import { getRackModel } from '../../../models/tenant/franchise/Rack.model.js';
 import { getInventoryAuditModel } from '../../../models/tenant/franchise/InventoryAudit.model.js';
 import { escapeRegex } from '../../../utils/wholesalePricing.js';
+import { getPagination, paginationMeta } from '../../../utils/pagination.js';
 
 // ────────────────────────────────────────────────────────────────────────────
 // GET /api/franchise/inventory/dashboard
@@ -106,16 +107,24 @@ export const getStockList = asyncHandler(async (req, res) => {
   // Status filter
   if (status === 'In Stock')     filter.$expr = { $gt: ['$currentStock', '$reorderLevel'] };
   if (status === 'Low Stock')    filter.$and = [{ $expr: { $lte: ['$currentStock', '$reorderLevel'] } }, { currentStock: { $gt: 0 } }];
-  if (status === 'Out of Stock') filter.currentStock = 0;
-
-  const skip = (Number(page) - 1) * Number(limit);
-  const [medicines, total] = await Promise.all([
-    Medicine.find(filter).skip(skip).limit(Number(limit)).lean(),
-    Medicine.countDocuments(filter),
-  ]);
+  if (status === 'Out of Stock') filter.currentStock = { $lte: 0 };
 
   const now = new Date();
   const in90 = new Date(now.getTime() + 90 * 86400000);
+
+  // Near Expiry must be resolved in the query, otherwise filtering after skip/limit
+  // leaves pages short and makes `total` wrong.
+  if (status === 'Near Expiry') {
+    const nearIds = await MedicineBatch.distinct('medicineId', { qty: { $gt: 0 }, isActive: true, expiryDate: { $lte: in90 } });
+    filter._id = { $in: nearIds };
+    filter.$expr = { $gt: ['$currentStock', '$reorderLevel'] };
+  }
+
+  const skip = (Number(page) - 1) * Number(limit);
+  const [medicines, total] = await Promise.all([
+    Medicine.find(filter).sort({ name: 1 }).skip(skip).limit(Number(limit)).lean(),
+    Medicine.countDocuments(filter),
+  ]);
 
   const result = await Promise.all(medicines.map(async (m) => {
     const batch = await MedicineBatch.findOne({ medicineId: m._id, qty: { $gt: 0 }, isActive: true }).sort({ expiryDate: 1 }).lean();
@@ -123,8 +132,6 @@ export const getStockList = asyncHandler(async (req, res) => {
     if (m.currentStock <= 0) itemStatus = 'Out of Stock';
     else if (m.currentStock <= m.reorderLevel) itemStatus = 'Low Stock';
     else if (batch && new Date(batch.expiryDate) <= in90) itemStatus = 'Near Expiry';
-
-    if (status === 'Near Expiry' && itemStatus !== 'Near Expiry') return null;
 
     return {
       id:             m._id,
@@ -154,13 +161,21 @@ export const getStockList = asyncHandler(async (req, res) => {
 // GET /api/franchise/inventory/near-expiry?days=90&page=
 // ────────────────────────────────────────────────────────────────────────────
 export const getNearExpiry = asyncHandler(async (req, res) => {
-  const { days = 90, status = 'All', page = 1, limit = 20 } = req.query;
+  const { days = 90, status = 'All', page = 1, limit = 20, search = '' } = req.query;
   const MedicineBatch = getMedicineBatchModel(req.db);
 
   const now    = new Date();
   const cutoff = new Date(now.getTime() + Number(days) * 86400000);
 
+  const in30   = new Date(now.getTime() + 30 * 86400000);
   const filter = { expiryDate: { $gte: now, $lte: cutoff }, qty: { $gt: 0 }, isActive: true };
+  if (status === 'Critical') filter.expiryDate = { $gte: now, $lte: cutoff < in30 ? cutoff : in30 };
+  if (status === 'Warning')  filter.expiryDate = { $gt: in30, $lte: cutoff };
+  if (search) {
+    const rx = new RegExp(escapeRegex(search), 'i');
+    const medIds = await getMedicineModel(req.db).distinct('_id', { name: rx });
+    filter.$or = [{ medicineId: { $in: medIds } }, { batchNo: rx }];
+  }
   const skip = (Number(page) - 1) * Number(limit);
 
   const [batches, total] = await Promise.all([
@@ -184,18 +199,26 @@ export const getNearExpiry = asyncHandler(async (req, res) => {
       value,
       status: itemStatus,
     };
-  }).filter(r => status === 'All' || r.status === status);
+  });
 
-  const critical = result.filter(r => r.daysLeft <= 30).length;
+  const [agg] = await MedicineBatch.aggregate([
+    { $match: filter },
+    { $group: {
+      _id: null,
+      qty: { $sum: '$qty' },
+      value: { $sum: { $multiply: ['$qty', { $ifNull: ['$mrp', { $ifNull: ['$purchasePrice', 0] }] }] } },
+      critical: { $sum: { $cond: [{ $lte: ['$expiryDate', in30] }, 1, 0] } },
+    } },
+  ]);
 
   return res.status(200).json(new apiResponse(200, {
     items: result,
     total, totalPages: Math.ceil(total / Number(limit)), currentPage: Number(page),
     summary: {
       total:     total,
-      qty:       batches.reduce((s, b) => s + b.qty, 0),
-      value:     batches.reduce((s, b) => s + (b.qty * (b.mrp || b.purchasePrice || 0)), 0),
-      critical,
+      qty:       agg?.qty || 0,
+      value:     agg?.value || 0,
+      critical:  agg?.critical || 0,
     },
   }, 'Near expiry items fetched'));
 });
@@ -210,8 +233,12 @@ export const getExpiredStock = asyncHandler(async (req, res) => {
   const now  = new Date();
   const skip = (Number(page) - 1) * Number(limit);
 
-  // Build base filter; search is applied after populate via JS filter
   const baseFilter = { expiryDate: { $lt: now }, qty: { $gt: 0 }, isActive: true };
+  if (search) {
+    const rx = new RegExp(escapeRegex(search), 'i');
+    const medIds = await getMedicineModel(req.db).distinct('_id', { name: rx });
+    baseFilter.$or = [{ medicineId: { $in: medIds } }, { batchNo: rx }];
+  }
 
   const [batches, total] = await Promise.all([
     MedicineBatch.find(baseFilter)
@@ -219,7 +246,7 @@ export const getExpiredStock = asyncHandler(async (req, res) => {
     MedicineBatch.countDocuments(baseFilter),
   ]);
 
-  let result = batches.map(b => ({
+  const result = batches.map(b => ({
     _id:       b._id,
     name:      b.medicineId?.name || 'Unknown',
     batch:     b.batchNo,
@@ -228,13 +255,6 @@ export const getExpiredStock = asyncHandler(async (req, res) => {
     qty:       b.qty,
     value:     b.qty * (b.mrp || 0),
   }));
-
-  if (search) {
-    result = result.filter(r =>
-      r.name.toLowerCase().includes(search.toLowerCase()) ||
-      r.batch?.toLowerCase().includes(search.toLowerCase())
-    );
-  }
 
   return res.status(200).json(new apiResponse(200, {
     items: result, total, totalPages: Math.ceil(total / Number(limit)),
@@ -272,7 +292,7 @@ export const getDamagedStock = asyncHandler(async (req, res) => {
     by:      i.by,
   }));
 
-  return res.status(200).json(new apiResponse(200, { items: result, total }, 'Damaged stock fetched'));
+  return res.status(200).json(new apiResponse(200, { items: result, total, totalPages: Math.max(1, Math.ceil(total / Number(limit))), currentPage: Number(page) }, 'Damaged stock fetched'));
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -290,7 +310,7 @@ export const getDeadStock = asyncHandler(async (req, res) => {
   ];
 
   const [items, total] = await Promise.all([
-    Medicine.find(baseFilter).skip(skip).limit(Number(limit)).lean(),
+    Medicine.find(baseFilter).sort({ name: 1 }).skip(skip).limit(Number(limit)).lean(),
     Medicine.countDocuments(baseFilter),
   ]);
 
@@ -304,7 +324,7 @@ export const getDeadStock = asyncHandler(async (req, res) => {
     status:  'Dead Stock',
   }));
 
-  return res.status(200).json(new apiResponse(200, { items: result, total }, 'Dead stock fetched'));
+  return res.status(200).json(new apiResponse(200, { items: result, total, totalPages: Math.max(1, Math.ceil(total / Number(limit))), currentPage: Number(page) }, 'Dead stock fetched'));
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -329,13 +349,19 @@ export const getFastMoving = asyncHandler(async (req, res) => {
     ...(search ? [{ $match: { 'items.medicineName': new RegExp(escapeRegex(search), 'i') } }] : []),
     { $group: { _id: '$items.medicineId', name: { $first: '$items.medicineName' }, totalQty: { $sum: '$items.qty' }, totalSales: { $sum: '$items.amount' } } },
     { $sort: { totalQty: -1 } },
-    { $skip: (Number(page) - 1) * Number(limit) },
-    { $limit: Number(limit) },
+    { $facet: {
+      rows:  [{ $skip: (Number(page) - 1) * Number(limit) }, { $limit: Number(limit) }],
+      count: [{ $count: 'n' }],
+    } },
   ]);
+  const rows  = top[0]?.rows || [];
+  const total = top[0]?.count?.[0]?.n || 0;
 
   return res.status(200).json(new apiResponse(200, {
-    items: top.map((t, i) => ({ rank: (Number(page) - 1) * Number(limit) + i + 1, medicineId: t._id, name: t.name, qty: t.totalQty, sales: `₹${t.totalSales.toLocaleString('en-IN')}`, status: 'Fast Moving' })),
-    total: top.length,
+    items: rows.map((t, i) => ({ rank: (Number(page) - 1) * Number(limit) + i + 1, medicineId: t._id, name: t.name, qty: t.totalQty, sales: `₹${(t.totalSales || 0).toLocaleString('en-IN')}`, status: 'Fast Moving' })),
+    total,
+    totalPages: Math.max(1, Math.ceil(total / Number(limit))),
+    currentPage: Number(page),
   }, 'Fast moving items fetched'));
 });
 
@@ -386,13 +412,19 @@ export const getSlowMoving = asyncHandler(async (req, res) => {
 // GET /api/franchise/inventory/ledger?medicineId=&page=
 // ────────────────────────────────────────────────────────────────────────────
 export const getStockLedger = asyncHandler(async (req, res) => {
-  const { medicineId, page = 1, limit = 20 } = req.query;
+  const { medicineId, medicine, page = 1, limit = 20 } = req.query;
   const SaleInvoice    = getSaleInvoiceModel(req.db);
   const Medicine       = getMedicineModel(req.db);
   const MedicineBatch  = getMedicineBatchModel(req.db);
 
+  // Accept a Mongo id or a medicine name (the UI sends what the user typed)
+  const term = String(medicineId || medicine || '').trim();
   let medFilter = {};
-  if (medicineId) medFilter._id = medicineId;
+  if (term) {
+    medFilter = /^[a-f\d]{24}$/i.test(term)
+      ? { _id: term }
+      : { $or: [{ name: new RegExp(escapeRegex(term), 'i') }, { barcode: term }] };
+  }
 
   const medicines = await Medicine.find(medFilter).limit(5).lean();
   const result = [];
@@ -452,13 +484,25 @@ export const getBatchExpiry = asyncHandler(async (req, res) => {
   const filter = { isActive: true };
   const skip = (Number(page) - 1) * Number(limit);
   const now = new Date();
+  const in30 = new Date(now.getTime() + 30 * 86400000);
+  const in90 = new Date(now.getTime() + 90 * 86400000);
+
+  if (search) {
+    const rx = new RegExp(escapeRegex(search), 'i');
+    const medIds = await getMedicineModel(req.db).distinct('_id', { name: rx });
+    filter.$or = [{ medicineId: { $in: medIds } }, { batchNo: rx }];
+  }
+  if (statusFilter === 'Expired')  filter.expiryDate = { $lt: now };
+  if (statusFilter === 'Critical') filter.expiryDate = { $gte: now, $lte: in30 };
+  if (statusFilter === 'Warning')  filter.expiryDate = { $gt: in30, $lte: in90 };
+  if (statusFilter === 'Safe')     filter.expiryDate = { $gt: in90 };
 
   const [batches, total] = await Promise.all([
-    MedicineBatch.find(filter).populate('medicineId', 'name mrp').sort({ expiryDate: 1 }).skip(skip).limit(Number(limit)).lean(),
+    MedicineBatch.find(filter).populate('medicineId', 'name mrp rackLocation').sort({ expiryDate: 1 }).skip(skip).limit(Number(limit)).lean(),
     MedicineBatch.countDocuments(filter),
   ]);
 
-  let result = batches.map(b => {
+  const result = batches.map(b => {
     const daysLeft = Math.ceil((new Date(b.expiryDate) - now) / 86400000);
     return {
       _id:      b._id,
@@ -474,15 +518,6 @@ export const getBatchExpiry = asyncHandler(async (req, res) => {
     };
   });
 
-  // Apply search filter on medicine name / batch after populate
-  if (search) {
-    result = result.filter(r =>
-      r.medicine.toLowerCase().includes(search.toLowerCase()) ||
-      r.batch?.toLowerCase().includes(search.toLowerCase())
-    );
-  }
-  // Apply status filter
-  if (statusFilter) result = result.filter(r => r.status === statusFilter);
 
   return res.status(200).json(new apiResponse(200, {
     batches: result, total,
@@ -853,16 +888,22 @@ export const createInventoryAudit = asyncHandler(async (req, res) => {
 // ────────────────────────────────────────────────────────────────────────────
 export const getPhysicalVerification = asyncHandler(async (req, res) => {
   const Audit = getInventoryAuditModel(req.db);
-  const items = await Audit.find({ status: 'completed' }).sort({ completedAt: -1 }).limit(20).lean();
+  const pg = getPagination(req.query, { force: true });
+  const filter = { status: 'completed' };
+  const [items, total] = await Promise.all([
+    Audit.find(filter).sort({ completedAt: -1 }).skip(pg.skip).limit(pg.limit).lean(),
+    Audit.countDocuments(filter),
+  ]);
 
-  return res.status(200).json(new apiResponse(200, items.map(a => ({
+  // `data` stays an array for existing callers; pagination info rides alongside it.
+  return res.status(200).json({ ...new apiResponse(200, items.map(a => ({
     _id:     a._id,
     auditNo: a.auditNo,
     date:    new Date(a.startedAt).toLocaleDateString('en-IN'),
     items:   a.items?.length || 0,
     status:  a.status,
     by:      a.by,
-  })), 'Physical verifications fetched'));
+  })), 'Physical verifications fetched'), pagination: paginationMeta(pg, total) });
 });
 
 export const submitPhysicalVerification = asyncHandler(async (req, res) => {

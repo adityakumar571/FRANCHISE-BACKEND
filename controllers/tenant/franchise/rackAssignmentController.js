@@ -3,6 +3,8 @@ import { asyncHandler } from '../../../utils/asyncHandler.js';
 import { apiResponse } from '../../../utils/apiResponse.js';
 import { getRackConfigModel } from '../../../models/tenant/franchise/RackConfig.model.js';
 import { getRackAssignmentModel } from '../../../models/tenant/franchise/RackAssignment.model.js';
+import { getRackModel } from '../../../models/tenant/franchise/Rack.model.js';
+import { getMedicineModel } from '../../../models/tenant/franchise/Medicine.model.js';
 import {
   getNextAvailablePosition,
   validatePosition,
@@ -131,6 +133,105 @@ export const updateRackConfig = asyncHandler(async (req, res) => {
 // GET /api/franchise/rack-assignments?counterId=&rackId=&page=
 // Get rack assignments with filtering
 // ────────────────────────────────────────────────────────────────────────────
+// ────────────────────────────────────────────────────────────────────────────
+// GET /api/franchise/rack-assignments/layout
+// One light call for the 3D layout: every active assignment + only the medicine
+// fields the layout needs (no batches), plus stock stats and unassigned count.
+// ────────────────────────────────────────────────────────────────────────────
+export const getRackLayoutData = asyncHandler(async (req, res) => {
+  const RackAssignment = getRackAssignmentModel(req.db);
+  const Medicine = getMedicineModel(req.db);
+  const Rack = getRackModel(req.db);
+  const franchiseId = req.user?._id;
+
+  const [assignments, rackDocs] = await Promise.all([
+    RackAssignment.find({ franchiseId, isActive: true })
+      .select('medicineId counterId rackId shelf row column position batchNo')
+      .sort({ position: 1 })
+      .lean(),
+    Rack.find({}).select('_id code').lean(),
+  ]);
+  // rackLocation.rackId is normally the rack code, but older data may hold the rack _id
+  const codeOf = new Map();
+  rackDocs.forEach((r) => { codeOf.set(String(r.code), r.code); codeOf.set(String(r._id), r.code); });
+
+  // RackAssignment: one location per medicine (first by position)
+  const locByMed = new Map();
+  for (const a of assignments) {
+    const k = String(a.medicineId);
+    if (!locByMed.has(k)) locByMed.set(k, a);
+  }
+  const rackSet = new Set(codeOf.keys());
+  const validLoc = (l) => l && l.rackId && codeOf.has(String(l.rackId)) && l.shelf && l.row && l.column;
+
+  const LIGHT = 'name salt company category formulation packSize mrp gstPercent currentStock reorderLevel isActive rackLocation';
+  const stockSplit = {
+    $group: {
+      _id: null,
+      total: { $sum: 1 },
+      out: { $sum: { $cond: [{ $lte: [{ $ifNull: ['$currentStock', 0] }, 0] }, 1, 0] } },
+      low: { $sum: { $cond: [{ $and: [
+        { $gt: [{ $ifNull: ['$currentStock', 0] }, 0] },
+        { $lte: [{ $ifNull: ['$currentStock', 0] }, { $ifNull: ['$reorderLevel', 10] }] },
+      ] }, 1, 0] } },
+    },
+  };
+
+  // medicine.rackLocation is the primary source (what the layout always used);
+  // RackAssignment fills in medicines that only have an assignment record
+  const [candidates, agg] = await Promise.all([
+    Medicine.find({
+      isActive: true,
+      $or: [
+        { 'rackLocation.rackId': { $in: [...rackSet] } },
+        { _id: { $in: [...locByMed.keys()] } },
+      ],
+    }).select(LIGHT).lean(),
+    Medicine.aggregate([{ $match: { isActive: true } }, stockSplit]),
+  ]);
+
+  const status = (m) => {
+    const st = Number(m.currentStock || 0);
+    if (st <= 0) return 'Out of Stock';
+    if (st <= Number(m.reorderLevel ?? 10)) return 'Low Stock';
+    return 'In Stock';
+  };
+
+  const locations = {};
+  const medicines = [];
+  for (const m of candidates) {
+    const a = locByMed.get(String(m._id));
+    const own = m.rackLocation;
+    const l = validLoc(own) ? own : validLoc(a) ? a : null;
+    if (!l) continue;
+    const rackLocation = {
+      rackId: codeOf.get(String(l.rackId)), counterId: a?.counterId, shelf: Number(l.shelf),
+      row: String(l.row).toUpperCase(), column: Number(l.column),
+      position: l.position || `${codeOf.get(String(l.rackId))}>${l.shelf}-${String(l.row).toUpperCase()}-${l.column}`,
+    };
+    locations[String(m._id)] = rackLocation;
+    medicines.push({ ...m, status: status(m), rackLocation });
+  }
+
+  const unassignedList = await Medicine.find({ isActive: true, _id: { $nin: medicines.map(m => m._id) } })
+    .select('name currentStock').sort({ name: 1 }).limit(50).lean();
+
+  const total = agg[0]?.total || 0;
+  return res.status(200).json(new apiResponse(200, {
+    medicines,
+    // medicineId → location, used to pin server search results on the rack
+    locations,
+    stats: {
+      total,
+      assigned: medicines.length,
+      unassigned: Math.max(0, total - medicines.length),
+      low: agg[0]?.low || 0,
+      out: agg[0]?.out || 0,
+    },
+    unassigned: unassignedList.map((m) => ({ _id: m._id, name: m.name, currentStock: m.currentStock })),
+  }, 'Layout data fetched'));
+});
+
 export const getRackAssignments = asyncHandler(async (req, res) => {
   const { counterId = '', rackId = '', medicineId = '', page = 1, limit = 50 } = req.query;
   const RackAssignment = getRackAssignmentModel(req.db);

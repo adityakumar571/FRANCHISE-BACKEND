@@ -1,6 +1,8 @@
 import SupplierMaster from "../models/SupplierMaster.model.js";
 import { apiResponse } from "../utils/apiResponse.js";
 import { apiError } from "../utils/apiError.js";
+import { getPagination, paginationMeta } from "../utils/pagination.js";
+import { escapeRegex } from "../utils/wholesalePricing.js";
 
 /* ─── No auto-seeding. Data must be added via admin or migration ─── */
 
@@ -20,14 +22,28 @@ export const getMasters = async (req, res) => {
       );
     }
 
-    const data = await SupplierMaster.find({ type })
-      .sort({ sortOrder: 1, name: 1 })
-      .select("_id name description sortOrder isActive")
-      .lean();
+    const filter = { type };
+    if (req.query.search) {
+      const rx = new RegExp(escapeRegex(String(req.query.search)), "i");
+      filter.$or = [{ name: rx }, { description: rx }];
+    }
 
-    return res
-      .status(200)
-      .json(new apiResponse(200, data, `${type} list fetched`));
+    // Paginates only when ?page= is sent; dropdown callers still get the full list
+    const pg = getPagination(req.query);
+    // paginated view lists active entries first so the split stays stable across pages
+    let q = SupplierMaster.find(filter)
+      .sort(pg.enabled ? { isActive: -1, sortOrder: 1, name: 1 } : { sortOrder: 1, name: 1 })
+      .select("_id name description sortOrder isActive");
+    if (pg.enabled) q = q.skip(pg.skip).limit(pg.limit);
+    const [data, total] = await Promise.all([
+      q.lean(),
+      pg.enabled ? SupplierMaster.countDocuments(filter) : null,
+    ]);
+
+    return res.status(200).json({
+      ...new apiResponse(200, data, `${type} list fetched`),
+      pagination: paginationMeta(pg, total ?? data.length),
+    });
   } catch (err) {
     return apiError(res, 500, false, "Failed to fetch masters", err.message);
   }

@@ -277,6 +277,7 @@ router.post('/admin/create', supplierValidationRules, SupplierController.createS
 // ✅ SECURITY: these were previously reachable WITHOUT any auth
 const superAdminOnly = [verifyMainJWT, authorizeMainUserType('Super Admin')]
 router.get('/:supplierId', ...superAdminOnly, SupplierController.getSupplierById)
+router.get('/:supplierId/medicines', ...superAdminOnly, SupplierController.getSupplierMedicines)
 router.post('/:supplierId/medicines', ...superAdminOnly, SupplierController.addMedicineToSupplier)
 router.put('/:supplierId/medicines/:medicineId', ...superAdminOnly, SupplierController.updateMedicine)
 router.delete('/:supplierId/medicines/:medicineId', ...superAdminOnly, SupplierController.deleteMedicine)

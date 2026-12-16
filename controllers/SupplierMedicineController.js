@@ -16,7 +16,8 @@ class SupplierMedicineController {
         sortBy = 'addedAt',
         sortOrder = 'desc',
         isAvailable = '',
-        lowStock = false
+        lowStock = false,
+        status = ''
       } = req.query
 
       const supplier = await Supplier.findById(req.supplier._id)
@@ -25,6 +26,20 @@ class SupplierMedicineController {
       }
 
       let medicines = [...supplier.medicines]
+
+      // overall stats (before filters) for the stat cards
+      const isLowMed = (m) => (m.stock || 0) > 0 && (m.stock || 0) <= (m.minStock || 20)
+      const stats = {
+        total: medicines.length,
+        available: medicines.filter(m => m.isAvailable !== false).length,
+        outOfStock: medicines.filter(m => (m.stock || 0) <= 0).length,
+        lowStock: medicines.filter(isLowMed).length,
+      }
+
+      // UI status filter: available | outofstock | lowstock
+      if (status === 'available') medicines = medicines.filter(m => m.isAvailable !== false)
+      else if (status === 'outofstock') medicines = medicines.filter(m => (m.stock || 0) <= 0)
+      else if (status === 'lowstock') medicines = medicines.filter(isLowMed)
 
       // Apply filters
       if (search) {
@@ -61,7 +76,7 @@ class SupplierMedicineController {
       })
 
       // Pagination
-      const startIndex = (parseInt(page) - 1) * parseInt(limit)
+      const startIndex = (Math.max(1, parseInt(page) || 1) - 1) * parseInt(limit)
       const endIndex = startIndex + parseInt(limit)
       const paginatedMedicines = medicines.slice(startIndex, endIndex)
 
@@ -70,6 +85,7 @@ class SupplierMedicineController {
       return res.status(200).json(
         new apiResponse(200, {
           medicines: paginatedMedicines,
+          stats,
           pagination: {
             currentPage: parseInt(page),
             totalPages,

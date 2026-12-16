@@ -73,7 +73,7 @@ const PurchaseOrderSchema = new mongoose.Schema({
   // Backorder tracking
   backorderStatus: { type: String, enum: ['none', 'pending', 'delayed', 'cancelled'], default: 'none' },
   backorderNote:   { type: String, trim: true },     // "Awaiting 95 items from Apollo"
-  backorderExpectedDate: { type: Date },             // When supplier says baaki items aayega
+  backorderExpectedDate: { type: Date },             // When the supplier says the remaining items will arrive
   daysWithoutGRN:  { type: Number, default: 0 },    // Alert if > 30 days
   
   notes:        { type: String, trim: true },

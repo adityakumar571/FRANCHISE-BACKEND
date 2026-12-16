@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 /**
  * MonthlyBill — Industry-level billing model
  *
- * Har bill mein:
+ * Every bill contains:
  * - lineItems[]         → Itemized invoice (like Zoho/Stripe)
  * - configSnapshot      → Pricing rules at time of generation
  * - subscriptionAddonsSnapshot → Active addons at time of generation

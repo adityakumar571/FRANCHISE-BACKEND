@@ -2,6 +2,8 @@ import { asyncHandler } from '../../../utils/asyncHandler.js';
 import { apiResponse } from '../../../utils/apiResponse.js';
 import { getCounterModel } from '../../../models/tenant/franchise/Counter.model.js';
 import { getRackModel } from '../../../models/tenant/franchise/Rack.model.js';
+import { getPagination, paginationMeta } from '../../../utils/pagination.js';
+import { escapeRegex } from '../../../utils/wholesalePricing.js';
 import mongoose from 'mongoose';
 
 console.log('✅ rackController loaded');
@@ -12,7 +14,7 @@ console.log('✅ rackController loaded');
  * Query: ?counterId=...
  */
 export const getRacks = asyncHandler(async (req, res) => {
-  const { counterId } = req.query;
+  const { counterId, search = '' } = req.query;
   console.log(`📌 [GET /racks] Fetching racks... counterId filter: ${counterId || 'none'}`);
 
   try {
@@ -29,15 +31,24 @@ export const getRacks = asyncHandler(async (req, res) => {
       console.log(`📍 Filtering by counter: ${counterId}`);
     }
 
-    const racks = await Rack.find(query)
-      .populate('counterId', 'code name location')
-      .sort({ code: 1 })
-      .lean();
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), 'i');
+      query.$or = [{ code: rx }, { name: rx }];
+    }
 
-    console.log(`✅ Found ${racks.length} racks`);
-    return res.status(200).json(
-      new apiResponse(200, racks, `${racks.length} racks fetched`)
-    );
+    // Paginates only when ?page= is sent; dropdowns calling without it still get every rack
+    const pg = getPagination(req.query);
+    let q = Rack.find(query).populate('counterId', 'code name location').sort({ code: 1 });
+    if (pg.enabled) q = q.skip(pg.skip).limit(pg.limit);
+    const [racks, total] = await Promise.all([
+      q.lean(),
+      pg.enabled ? Rack.countDocuments(query) : null,
+    ]);
+
+    return res.status(200).json({
+      ...new apiResponse(200, racks, `${racks.length} racks fetched`),
+      pagination: paginationMeta(pg, total ?? racks.length),
+    });
   } catch (error) {
     console.error('❌ Error fetching racks:', error.message);
     throw error;
