@@ -1,4 +1,4 @@
-import Supplier from '../models/Supplier.model.js'
+﻿import Supplier from '../models/Supplier.model.js'
 import { validationResult } from 'express-validator'
 import { apiError } from '../utils/apiError.js'
 import { apiResponse } from '../utils/apiResponse.js'
@@ -10,7 +10,7 @@ class SupplierController {
     try {
       const {
         page = 1,
-        limit = 10,
+        limit = 20,
         search = '',
         status = '',
         businessType = '',
@@ -93,7 +93,7 @@ class SupplierController {
     try {
       const errors = validationResult(req)
       if (!errors.isEmpty()) {
-        console.log('❌ Validation errors:', JSON.stringify(errors.array(), null, 2))
+        console.log('âŒ Validation errors:', JSON.stringify(errors.array(), null, 2))
         return apiError(res, 400, false, 'Validation failed', errors.array())
       }
 
@@ -106,7 +106,7 @@ class SupplierController {
         return apiError(res, 403, false, 'Only Super Admin can create suppliers')
       }
 
-      console.log('✅ Creating supplier with data:', JSON.stringify(req.body, null, 2))
+      console.log('âœ… Creating supplier with data:', JSON.stringify(req.body, null, 2))
 
       const supplierData = {
         ...req.body,
@@ -126,7 +126,7 @@ class SupplierController {
       const populatedSupplier = await Supplier.findById(supplier._id)
         .populate('createdBy', 'name email')
 
-      console.log('✅ Supplier created successfully:', supplier._id)
+      console.log('âœ… Supplier created successfully:', supplier._id)
 
       return res.status(201).json(
         new apiResponse(201, populatedSupplier, 'Supplier created successfully by Super Admin')
