@@ -29,22 +29,27 @@ export const tenantLogin = asyncHandler(async (req, res) => {
 });
 
 export const loginWithPassword = asyncHandler(async (req, res) => {
-  const { userId, password } = req.body;
+  const { userId, phoneNumber, password } = req.body;
 
-  if (!userId || !password) {
+  // Accept either userId or phoneNumber
+  if ((!userId && !phoneNumber) || !password) {
     return res
       .status(400)
-      .json(new apiResponse(400, null, "UserId and password are required"));
+      .json(new apiResponse(400, null, "UserId/Phone and password are required"));
   }
 
   const User = getUserModel(req.db);
 
   try {
+    // ✅ Support login by userId OR phone number
+    const query = phoneNumber ? { phone: phoneNumber } : { userId };
+    
     // ✅ Explicitly fetch password field (override select: false)
-    const existingUser = await User.findOne({ userId }).select('+password +userId +role +activeStatus +name +email +phone +gender +isNew +createdAt +updatedAt');
+    const existingUser = await User.findOne(query).select('+password +userId +role +activeStatus +name +email +phone +gender +isNew +createdAt +updatedAt');
     
     console.log('🔍 Login Debug:', {
-      userId,
+      identifier: userId || phoneNumber,
+      loginMethod: phoneNumber ? 'phone' : 'userId',
       userFound: !!existingUser,
       hasPassword: !!existingUser?.password,
       passwordLength: existingUser?.password?.length || 0
