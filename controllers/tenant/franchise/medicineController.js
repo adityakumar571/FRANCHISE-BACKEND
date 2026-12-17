@@ -8,6 +8,7 @@ import { getMedicineModel } from "../../../models/tenant/franchise/Medicine.mode
 import { getMedicineBatchModel } from "../../../models/tenant/franchise/MedicineBatch.model.js";
 import { getRackModel } from "../../../models/tenant/franchise/Rack.model.js";
 import { getCounterModel } from "../../../models/tenant/franchise/Counter.model.js";
+import { getStockAdjustmentModel } from "../../../models/tenant/franchise/StockAdjustment.model.js";
 import SupplierMaster from "../../../models/SupplierMaster.model.js";
 import { escapeRegex } from '../../../utils/wholesalePricing.js';
 
@@ -1864,4 +1865,86 @@ export const previewBulkUpload = asyncHandler(async (req, res) => {
       .status(500)
       .json(new apiResponse(500, null, "Preview failed: " + error.message));
   }
+});
+
+
+// ────────────────────────────────────────────────────────────────────────────
+// DELETE /api/franchise/medicines/:id
+// Delete a medicine and all its associated batches (HARD DELETE)
+// Automatically discards all batches if currentStock > 0
+// ────────────────────────────────────────────────────────────────────────────
+export const deleteMedicine = asyncHandler(async (req, res) => {
+  const Medicine = getMedicineModel(req.db);
+  const MedicineBatch = getMedicineBatchModel(req.db);
+  const StockAdjustment = getStockAdjustmentModel(req.db);
+
+  const { id } = req.params;
+
+  // Check if medicine exists
+  const medicine = await Medicine.findById(id);
+  if (!medicine) {
+    return res.status(404).json(new apiResponse(404, null, 'Medicine not found'));
+  }
+
+  const medicineName = medicine.name;
+  let totalDiscarded = 0;
+
+  // If medicine has active stock, auto-discard all batches
+  if (medicine.currentStock > 0) {
+    console.log(`⚠️ Medicine has stock: ${medicine.currentStock}. Auto-discarding batches...`);
+    
+    // Find all active batches with quantity
+    const activeBatches = await MedicineBatch.find({ 
+      medicineId: id, 
+      qty: { $gt: 0 },
+      isActive: true 
+    });
+
+    // Create stock adjustment records for each batch
+    for (const batch of activeBatches) {
+      const qtyToDiscard = batch.qty;
+      totalDiscarded += qtyToDiscard;
+
+      // Create audit record
+      await StockAdjustment.create({
+        adjNo: `ADJ-DEL-${Date.now()}-${batch._id.toString().slice(-6)}`,
+        medicine: medicineName,
+        batch: batch.batchNo,
+        type: 'damaged',
+        qty: -qtyToDiscard,
+        reason: `Auto-discarded during medicine deletion`,
+        status: 'completed',
+        by: req.user?.name || 'System',
+      });
+
+      // Set batch qty to 0
+      batch.qty = 0;
+      await batch.save();
+    }
+
+    // Update medicine current stock to 0
+    medicine.currentStock = 0;
+    await medicine.save();
+
+    console.log(`✅ Auto-discarded ${totalDiscarded} units from ${activeBatches.length} batches`);
+  }
+
+  // Delete all associated batches (including discarded ones)
+  const batchesDeleted = await MedicineBatch.deleteMany({ medicineId: id });
+  
+  // HARD DELETE: Permanently remove medicine from database
+  await Medicine.findByIdAndDelete(id);
+
+  console.log(`✅ Medicine HARD DELETED: ${medicineName} (ID: ${id}) | Batches deleted: ${batchesDeleted.deletedCount} | Stock discarded: ${totalDiscarded}`);
+
+  // Dispatch event for real-time sync
+  res.status(200).json(new apiResponse(200, {
+    medicineId: id,
+    medicineName: medicineName,
+    batchesDeleted: batchesDeleted.deletedCount,
+    stockDiscarded: totalDiscarded,
+  }, totalDiscarded > 0 
+    ? `Medicine deleted successfully. Auto-discarded ${totalDiscarded} units.`
+    : 'Medicine deleted successfully'
+  ));
 });

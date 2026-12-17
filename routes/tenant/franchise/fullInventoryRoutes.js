@@ -4,6 +4,7 @@ import {
   getStockList,
   getNearExpiry,
   getExpiredStock,
+  discardExpiredStock,
   getDamagedStock,
   getDeadStock,
   getFastMoving,
@@ -29,6 +30,7 @@ router.get('/dashboard',                   getInventoryDashboard);
 router.get('/stock',                       getStockList);
 router.get('/near-expiry',                 getNearExpiry);
 router.get('/expired',                     getExpiredStock);
+router.delete('/discard-expired/:batchId', discardExpiredStock);
 router.get('/damaged',                     getDamagedStock);
 router.get('/dead-stock',                  getDeadStock);
 router.get('/fast-moving',                 getFastMoving);

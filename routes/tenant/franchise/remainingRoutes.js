@@ -47,6 +47,8 @@ import {
   bulkUploadMedicines,
   previewBulkUpload,
   getBulkUploadStatus,
+  // NEW: Delete Medicine
+  deleteMedicine,
 } from "../../../controllers/tenant/franchise/medicineController.js";
 
 // ── Supplier Masters (shared Category / Unit / Company) ──
@@ -252,6 +254,7 @@ router.get("/medicines", getMedicines);
 router.post("/medicines", createMedicine);
 router.put("/medicines/:id", updateMedicine);
 router.get("/medicines/:id", getMedicineById);
+router.delete("/medicines/:id", deleteMedicine);
 router.patch("/medicines/:id/status", toggleMedicineStatus);
 router.put("/medicines/:id/location", updateMedicineLocation);
 router.post("/medicines/:id/batch", addBatchToMedicine);

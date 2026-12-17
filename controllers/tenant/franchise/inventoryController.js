@@ -240,10 +240,11 @@ export const getExpiredStock = asyncHandler(async (req, res) => {
     baseFilter.$or = [{ medicineId: { $in: medIds } }, { batchNo: rx }];
   }
 
-  const [batches, total] = await Promise.all([
+  const [batches, total, allExpiredBatches] = await Promise.all([
     MedicineBatch.find(baseFilter)
       .populate('medicineId', 'name mrp').sort({ expiryDate: 1 }).skip(skip).limit(Number(limit)).lean(),
     MedicineBatch.countDocuments(baseFilter),
+    MedicineBatch.find(baseFilter).populate('medicineId', 'mrp').lean(), // For KPI calculation
   ]);
 
   const result = batches.map(b => ({
@@ -256,9 +257,91 @@ export const getExpiredStock = asyncHandler(async (req, res) => {
     value:     b.qty * (b.mrp || 0),
   }));
 
+  // Calculate KPIs
+  const totalQty = allExpiredBatches.reduce((sum, b) => sum + (b.qty || 0), 0);
+  const totalValue = allExpiredBatches.reduce((sum, b) => sum + (b.qty * (b.medicineId?.mrp || 0)), 0);
+  const sixMonthsAgo = new Date(now.getTime() - 180 * 86400000);
+  const critical = allExpiredBatches.filter(b => new Date(b.expiryDate) >= sixMonthsAgo).length;
+
   return res.status(200).json(new apiResponse(200, {
-    items: result, total, totalPages: Math.ceil(total / Number(limit)),
+    items: result,
+    total,
+    totalPages: Math.ceil(total / Number(limit)),
+    kpis: {
+      total,
+      totalQty,
+      totalValue,
+      critical,
+    },
   }, 'Expired stock fetched'));
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// DELETE /api/franchise/inventory/discard-expired/:batchId
+// ────────────────────────────────────────────────────────────────────────────
+export const discardExpiredStock = asyncHandler(async (req, res) => {
+  const { batchId } = req.params;
+  const MedicineBatch = getMedicineBatchModel(req.db);
+  const StockAdjustment = getStockAdjustmentModel(req.db);
+  const Medicine = getMedicineModel(req.db);
+
+  // Find the batch with medicine details
+  const batch = await MedicineBatch.findById(batchId).populate('medicineId');
+  if (!batch) {
+    return res.status(404).json(new apiResponse(404, null, 'Batch not found'));
+  }
+
+  // Check if already expired
+  if (new Date(batch.expiryDate) >= new Date()) {
+    return res.status(400).json(new apiResponse(400, null, 'Batch is not expired yet'));
+  }
+
+  const qtyToDiscard = batch.qty;
+  if (qtyToDiscard <= 0) {
+    return res.status(400).json(new apiResponse(400, null, 'No stock to discard'));
+  }
+
+  const medicineId = batch.medicineId?._id || batch.medicineId;
+  if (!medicineId) {
+    return res.status(400).json(new apiResponse(400, null, 'Medicine ID not found in batch'));
+  }
+
+  // Create stock adjustment record for audit trail
+  const adjNo = `ADJ-${Date.now()}`;
+  await StockAdjustment.create({
+    adjNo,
+    medicine: batch.medicineId?.name || 'Unknown',
+    batch: batch.batchNo,
+    type: 'damaged', // or create new type 'expired'
+    qty: -qtyToDiscard,
+    reason: `Expired on ${new Date(batch.expiryDate).toLocaleDateString('en-IN')}`,
+    status: 'completed',
+    by: req.user?.name || 'System',
+  });
+
+  // Update batch quantity to 0
+  batch.qty = 0;
+  await batch.save();
+
+  // Update medicine current stock
+  const medicine = await Medicine.findById(medicineId);
+  if (medicine) {
+    const oldStock = medicine.currentStock;
+    medicine.currentStock = Math.max(0, medicine.currentStock - qtyToDiscard);
+    await medicine.save();
+    
+    console.log(`✅ Medicine stock updated: ${oldStock} → ${medicine.currentStock} (discarded: ${qtyToDiscard})`);
+    
+    return res.status(200).json(new apiResponse(200, {
+      batchId,
+      discardedQty: qtyToDiscard,
+      medicineId: medicine._id,
+      oldStock,
+      newStock: medicine.currentStock,
+    }, 'Expired stock discarded successfully'));
+  } else {
+    return res.status(404).json(new apiResponse(404, null, 'Medicine not found'));
+  }
 });
 
 // ────────────────────────────────────────────────────────────────────────────
