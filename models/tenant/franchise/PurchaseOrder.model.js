@@ -75,6 +75,15 @@ const PurchaseOrderSchema = new mongoose.Schema({
   backorderNote:   { type: String, trim: true },     // "Awaiting 95 items from Apollo"
   backorderExpectedDate: { type: Date },             // When the supplier says the remaining items will arrive
   daysWithoutGRN:  { type: Number, default: 0 },    // Alert if > 30 days
+
+  // Supplier dispatch / invoice details (filled by supplier on dispatch)
+  dispatchedAt:         { type: Date },
+  trackingNumber:       { type: String, trim: true },
+  courierName:          { type: String, trim: true },
+  expectedDeliveryDate: { type: Date },
+  dispatchNotes:        { type: String, trim: true },
+  supplierInvoiceNo:    { type: String, trim: true }, // Supplier's bill/invoice number (use in GRN)
+  supplierInvoiceDate:  { type: Date },
   
   notes:        { type: String, trim: true },
   source:       { type: String, enum: ['purchase_module', 'live_rates_module'], default: 'purchase_module', index: true },

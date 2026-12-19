@@ -341,13 +341,13 @@ export const updateOrderStatus = asyncHandler(async (req, res) => {
 export const dispatchOrder = asyncHandler(async (req, res) => {
   const supplierId = req.supplier?._id?.toString();
   const orderId = req.params.id;
-  const { trackingNumber, courierName, expectedDelivery, notes } = req.body;
+  const { trackingNumber, courierName, expectedDelivery, notes, supplierInvoiceNo, supplierInvoiceDate } = req.body;
 
   if (!supplierId) {
     return res.status(401).json(new apiResponse(401, null, 'Not authenticated'));
   }
 
-  console.log('📦 Dispatching order:', { orderId, trackingNumber, courierName });
+  console.log('📦 Dispatching order:', { orderId, trackingNumber, courierName, supplierInvoiceNo });
 
   try {
     // Get all active tenants
@@ -384,6 +384,8 @@ export const dispatchOrder = asyncHandler(async (req, res) => {
             courierName,
             expectedDeliveryDate: expectedDelivery ? new Date(expectedDelivery) : undefined,
             dispatchNotes: notes,
+            supplierInvoiceNo: supplierInvoiceNo?.trim() || undefined,
+            supplierInvoiceDate: supplierInvoiceDate ? new Date(supplierInvoiceDate) : undefined,
             updatedAt: new Date()
           },
           { new: true }
@@ -395,7 +397,8 @@ export const dispatchOrder = asyncHandler(async (req, res) => {
             _id: order._id,
             poNo: order.poNo,
             status: order.status,
-            trackingNumber: order.trackingNumber
+            trackingNumber: order.trackingNumber,
+            supplierInvoiceNo: order.supplierInvoiceNo || null,
           }, 'Order dispatched successfully'));
         }
       } catch (dbError) {

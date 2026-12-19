@@ -608,6 +608,9 @@ export const getPurchaseOrderById = asyncHandler(async (req, res) => {
     updatedAt: formatDate(po.updatedAt),
     orderDate: formatDate(po.orderDate),
     lastGRNDate: po.lastGRNDate ? formatDate(po.lastGRNDate) : null,
+    dispatchedAt: po.dispatchedAt ? formatDate(po.dispatchedAt) : null,
+    supplierInvoiceDate: po.supplierInvoiceDate ? formatDate(po.supplierInvoiceDate) : null,
+    expectedDeliveryDate: po.expectedDeliveryDate ? formatDate(po.expectedDeliveryDate) : null,
   };
 
   return res.status(200).json(new apiResponse(200, formattedPO, 'Purchase order fetched'));
