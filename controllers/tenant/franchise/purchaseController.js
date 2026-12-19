@@ -1813,3 +1813,173 @@ export const getSupplierMedicines = asyncHandler(async (req, res) => {
     totalMedicines: medicines.length,
   }, 'Supplier medicines fetched successfully'));
 });
+
+
+// ────────────────────────────────────────────────────────────────────────────
+// POST /api/franchise/purchase/orders/:id/receive
+// Receive goods and generate purchase invoice
+// ────────────────────────────────────────────────────────────────────────────
+export const receiveGoodsAndGenerateInvoice = asyncHandler(async (req, res) => {
+  const PurchaseOrder = getPurchaseOrderModel(req.db);
+  const PurchaseInvoice = getPurchaseInvoiceModel(req.db);
+  const Medicine = getMedicineModel(req.db);
+  const MedicineBatch = getMedicineBatchModel(req.db);
+
+  const { id } = req.params;
+  const { supplierInvoiceNo, invoiceDate, receivedDate = new Date() } = req.body;
+
+  // Validate input
+  if (!supplierInvoiceNo || !invoiceDate) {
+    return res.status(400).json(new apiResponse(400, null, 'Supplier invoice number and date are required'));
+  }
+
+  // Find PO
+  const po = await PurchaseOrder.findById(id);
+  if (!po) {
+    return res.status(404).json(new apiResponse(404, null, 'Purchase order not found'));
+  }
+
+  // Check if already received
+  if (po.status === 'completed') {
+    return res.status(400).json(new apiResponse(400, null, 'Purchase order already completed'));
+  }
+
+  // Create purchase invoice
+  const invoice = new PurchaseInvoice({
+    poNo: po.poNo,
+    poId: po._id,
+    supplierInvoiceNo,
+    invoiceDate: new Date(invoiceDate),
+    receivedDate: new Date(receivedDate),
+    supplierName: po.supplier || po.supplierName,
+    supplierAddress: po.supplierAddress,
+    supplierGstin: po.supplierGstin,
+    supplierPhone: po.supplierPhone,
+    items: po.items.map(item => ({
+      medicineId: item.medicineId,
+      medicineName: item.medicineName,
+      genericName: item.genericName,
+      brand: item.brand,
+      category: item.category,
+      salt: item.salt,
+      strength: item.strength,
+      quantity: item.quantity,
+      purchasePrice: item.purchasePrice || item.ptr,
+      mrp: item.mrp,
+      batchNo: item.batchNo,
+      expiryDate: item.expiryDate,
+      hsnCode: item.hsnCode,
+      gstPct: item.gstPct || 12,
+    })),
+    subtotal: po.totalAmount || 0,
+    totalGst: po.items.reduce((sum, it) => {
+      const amt = (it.quantity || 0) * (it.purchasePrice || it.ptr || 0);
+      return sum + (amt * (it.gstPct || 12) / 100);
+    }, 0),
+    grandTotal: po.totalAmount || 0,
+    status: 'received',
+    createdAt: new Date(),
+  });
+
+  await invoice.save();
+
+  // Update PO status
+  po.status = 'completed';
+  po.receivedDate = new Date(receivedDate);
+  await po.save();
+
+  // Update inventory for each item
+  for (const item of po.items) {
+    if (!item.medicineId) continue;
+
+    // Find or create medicine
+    let medicine = await Medicine.findById(item.medicineId);
+    if (!medicine) {
+      // Create new medicine if not exists
+      medicine = new Medicine({
+        name: item.medicineName,
+        genericName: item.genericName,
+        brand: item.brand,
+        category: item.category,
+        salt: item.salt,
+        strength: item.strength,
+        mrp: item.mrp,
+        ptr: item.purchasePrice || item.ptr,
+        stock: 0,
+        minStock: 10,
+        maxStock: 1000,
+        status: 'active',
+      });
+      await medicine.save();
+    }
+
+    // Update medicine stock
+    medicine.stock = (medicine.stock || 0) + (item.quantity || 0);
+    medicine.ptr = item.purchasePrice || item.ptr || medicine.ptr;
+    medicine.mrp = item.mrp || medicine.mrp;
+    medicine.lastPurchaseDate = new Date(receivedDate);
+    await medicine.save();
+
+    // Create batch entry
+    if (item.batchNo) {
+      const batch = new MedicineBatch({
+        medicineId: medicine._id,
+        medicineName: item.medicineName,
+        batchNo: item.batchNo,
+        expiryDate: item.expiryDate,
+        quantity: item.quantity,
+        purchasePrice: item.purchasePrice || item.ptr,
+        mrp: item.mrp,
+        supplierName: po.supplier || po.supplierName,
+        purchaseDate: new Date(receivedDate),
+        status: 'active',
+      });
+      await batch.save();
+    }
+  }
+
+  console.log('✅ Goods received and invoice generated:', { invoiceId: invoice._id, poNo: po.poNo });
+
+  return res.status(201).json(new apiResponse(201, {
+    _id: invoice._id,
+    invoiceNo: invoice.supplierInvoiceNo,
+    poNo: po.poNo,
+  }, 'Goods received successfully and invoice generated'));
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// GET /api/franchise/purchase/invoice/:id
+// Get purchase invoice details
+// ────────────────────────────────────────────────────────────────────────────
+export const getPurchaseInvoiceById = asyncHandler(async (req, res) => {
+  const PurchaseInvoice = getPurchaseInvoiceModel(req.db);
+  
+  const invoice = await PurchaseInvoice.findById(req.params.id).lean();
+  
+  if (!invoice) {
+    return res.status(404).json(new apiResponse(404, null, 'Purchase invoice not found'));
+  }
+
+  // Format dates
+  const formatDate = (date) => {
+    if (!date) return null;
+    try {
+      const d = new Date(date);
+      if (isNaN(d.getTime())) return null;
+      return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+    } catch (e) {
+      return null;
+    }
+  };
+
+  const formattedInvoice = {
+    ...invoice,
+    invoiceDate: formatDate(invoice.invoiceDate),
+    receivedDate: formatDate(invoice.receivedDate),
+    createdAt: formatDate(invoice.createdAt),
+  };
+
+  return res.status(200).json(new apiResponse(200, formattedInvoice, 'Purchase invoice fetched successfully'));
+});
+
+// ────────────────────────────────────────────────────────────────────────────
