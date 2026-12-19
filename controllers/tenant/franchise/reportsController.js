@@ -56,6 +56,7 @@ export const getSalesReport = asyncHandler(async (req, res) => {
     },
     paymentBreakdown,
     invoices: invoices.map(i => ({
+      _id:       i._id,
       invoiceNo: i.invoiceNo,
       date:      new Date(i.invoiceDate).toLocaleDateString('en-IN'),
       time:      new Date(i.invoiceDate).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
