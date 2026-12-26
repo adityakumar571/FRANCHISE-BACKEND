@@ -633,7 +633,7 @@ export const createMedicine = asyncHandler(async (req, res) => {
     packSize: req.body.packSize || "",
     mrp: req.body.mrp,
     purchasePrice: req.body.purchasePrice || 0,
-    gstPercent: req.body.gstPercent || 12,
+    gstPercent: req.body.gstPercent ?? 12, // 0% is valid
     reorderLevel: req.body.reorderLevel || 20,
     barcode: req.body.barcode || "",
     imageUrl: req.body.imageUrl || "",
@@ -677,10 +677,35 @@ export const createMedicine = asyncHandler(async (req, res) => {
   );
 });
 
+// Billing reads the MRP from the batches, so an MRP edit has to reach them too.
+// Batches that carried the old medicine MRP follow it automatically. Batches with a
+// different MRP (e.g. from another GRN) change only when `all` is true.
+// Updates both stores: the MedicineBatch collection and the embedded Medicine.batches[].
+const syncBatchMrp = async (db, medicineId, { oldMrp, newMrp, all }) => {
+  if (!all && oldMrp === newMrp) return 0;
+  const Medicine = getMedicineModel(db);
+  const MedicineBatch = getMedicineBatchModel(db);
+  const match = all ? { $ne: newMrp } : oldMrp;
+
+  const result = await MedicineBatch.updateMany(
+    { medicineId, mrp: match },
+    { $set: { mrp: newMrp } },
+  );
+  await Medicine.updateOne(
+    { _id: medicineId, "batches.0": { $exists: true } },
+    { $set: { "batches.$[b].mrp": newMrp } },
+    { arrayFilters: [{ "b.mrp": match }] },
+  );
+  return result.modifiedCount;
+};
+
 // ── PUT /api/franchise/medicines/:id
+// Pass syncBatchMrp: true to set the medicine MRP on every batch.
 export const updateMedicine = asyncHandler(async (req, res) => {
   const Medicine = getMedicineModel(req.db);
-  const med = await Medicine.findByIdAndUpdate(req.params.id, req.body, {
+  const { syncBatchMrp: syncAll, ...updates } = req.body;
+  const before = await Medicine.findById(req.params.id).select("mrp gstPercent").lean();
+  let med = before && await Medicine.findByIdAndUpdate(req.params.id, updates, {
     new: true,
     runValidators: true,
   });
@@ -688,6 +713,25 @@ export const updateMedicine = asyncHandler(async (req, res) => {
     return res
       .status(404)
       .json(new apiResponse(404, null, "Medicine not found"));
+
+  if (updates.mrp !== undefined && med.mrp > 0) {
+    await syncBatchMrp(req.db, med._id, {
+      oldMrp: before.mrp,
+      newMrp: med.mrp,
+      all: syncAll === true,
+    });
+    med = await Medicine.findById(med._id);
+  }
+
+  // Batches from Excel hold a copy of the medicine GST%, which billing prefers when
+  // a batch is picked. Batches with a different GST% are left alone; 0 already means
+  // "use the medicine's GST%".
+  if (updates.gstPercent !== undefined && before.gstPercent > 0 && med.gstPercent !== before.gstPercent) {
+    await getMedicineBatchModel(req.db).updateMany(
+      { medicineId: med._id, gst: before.gstPercent },
+      { $set: { gst: med.gstPercent } },
+    );
+  }
   return res.status(200).json(new apiResponse(200, med, "Medicine updated"));
 });
 
@@ -1276,8 +1320,8 @@ export const updateMedicineLocation = asyncHandler(async (req, res) => {
 // Add a new batch to existing medicine
 export const addBatchToMedicine = asyncHandler(async (req, res) => {
   const Medicine = getMedicineModel(req.db);
+  const MedicineBatch = getMedicineBatchModel(req.db);
   const {
-    batchNo,
     mfgDate,
     expiryDate,
     quantity,
@@ -1285,8 +1329,9 @@ export const addBatchToMedicine = asyncHandler(async (req, res) => {
     purchasePrice,
     supplierName,
   } = req.body;
+  const batchNo = String(req.body.batchNo || "").trim();
 
-  if (!batchNo || !expiryDate || !quantity) {
+  if (!batchNo || !expiryDate || !(parseInt(quantity) > 0)) {
     return res
       .status(400)
       .json(
@@ -1304,9 +1349,41 @@ export const addBatchToMedicine = asyncHandler(async (req, res) => {
       .status(404)
       .json(new apiResponse(404, null, "Medicine not found"));
 
+  // Billing and Batch Details read the MedicineBatch collection, so every batch
+  // must be stored there as well as in the embedded Medicine.batches[].
+  const createLedgerBatch = (b) =>
+    MedicineBatch.create({
+      medicineId: med._id,
+      batchNo: b.batchNo,
+      mfgDate: b.mfgDate,
+      expiryDate: b.expiryDate,
+      qty: b.availableQty ?? b.quantity,
+      mrp: b.mrp,
+      purchasePrice: b.purchasePrice,
+      ptr: b.purchasePrice,
+      rackLocation: med.rackLocation,
+      isActive: true,
+      // gst stays 0 → billing uses the medicine's GST%
+    });
+
   // Check if batch already exists
-  const batchExists = med.batches.some((b) => b.batchNo === batchNo);
-  if (batchExists) {
+  const sameNo = new RegExp(`^\\s*${escapeRegex(batchNo)}\\s*$`, "i");
+  const embedded = med.batches.find((b) => sameNo.test(b.batchNo));
+  const inLedger = await MedicineBatch.exists({ medicineId: med._id, batchNo: sameNo });
+
+  // Batch added earlier but never written to MedicineBatch: link the saved one,
+  // without adding its stock a second time.
+  if (embedded && !inLedger) {
+    const ledger = await createLedgerBatch(embedded);
+    return res.status(200).json(
+      new apiResponse(
+        200,
+        { _id: med._id, name: med.name, currentStock: med.currentStock, batches: med.batches },
+        `Batch ${embedded.batchNo} was already saved — now available in billing with its saved qty ${ledger.qty} and MRP ₹${ledger.mrp}`,
+      ),
+    );
+  }
+  if (embedded || inLedger) {
     return res
       .status(400)
       .json(
@@ -1332,6 +1409,7 @@ export const addBatchToMedicine = asyncHandler(async (req, res) => {
   });
 
   await med.save();
+  await createLedgerBatch(med.batches[med.batches.length - 1]);
 
   console.log(
     "📦 Batch added to",
@@ -1713,6 +1791,55 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
             match.rackLocation = doc.rackLocation;
           };
           if (match.rackLocation?.rackId && !needsRelocation) markRackUsed(match.rackLocation.rackId);
+
+          // Same batch already exists → update only its price (MRP / purchase price).
+          // Stock is NOT added again, so re-uploading never doubles the quantity.
+          const rowBatchNo = String(row.batchNo ?? "").trim();
+          const newMrp = parseFloat(row.mrp);
+          const rawPP = row.purchasePrice;
+          const newPP = rawPP !== undefined && rawPP !== null && String(rawPP).trim() !== "" ? parseFloat(rawPP) : NaN;
+          if (rowBatchNo && (Number.isFinite(newMrp) || Number.isFinite(newPP))) {
+            const bnLower = rowBatchNo.toLowerCase();
+            const doc = await Medicine.findById(match._id);
+            const sub = doc?.batches?.find((b) => String(b.batchNo).trim().toLowerCase() === bnLower);
+            const sep = await MedicineBatch.findOne({ medicineId: match._id, batchNo: new RegExp(`^${escapeRegex(rowBatchNo)}$`, "i") });
+            if (sub || sep) {
+              const oldMrp = Number(sub?.mrp ?? sep?.mrp);
+              const oldPP = Number(sub?.purchasePrice ?? sep?.purchasePrice);
+              const mrpChanged = Number.isFinite(newMrp) && newMrp > 0 && newMrp !== oldMrp;
+              const ppChanged = Number.isFinite(newPP) && newPP > 0 && newPP !== oldPP;
+              if (needsRelocation && doc) doc.rackLocation = await allocateSlot();
+              if (mrpChanged || ppChanged) {
+                if (sub) {
+                  if (mrpChanged) sub.mrp = newMrp;
+                  if (ppChanged) sub.purchasePrice = newPP;
+                }
+                if (sep) {
+                  if (mrpChanged) sep.mrp = newMrp;
+                  if (ppChanged) { sep.purchasePrice = newPP; sep.ptr = newPP; }
+                  await sep.save();
+                }
+              }
+              if (doc && (mrpChanged || ppChanged || needsRelocation)) {
+                if (!doc.counterId) doc.counterId = resolvedCounterId;
+                doc.updatedBy = req.user?._id;
+                await doc.save();
+                match.rackLocation = doc.rackLocation;
+              }
+              if (mrpChanged || ppChanged) {
+                const parts = [];
+                if (mrpChanged) parts.push(`MRP ₹${oldMrp} → ₹${newMrp}`);
+                if (ppChanged) parts.push(`Purchase ₹${oldPP} → ₹${newPP}`);
+                results.updated.push({ row: rowNo, name: doc?.name || label, action: "price_updated", medicineId: match._id, batchNo: rowBatchNo, change: parts.join(", ") });
+                results.summary.updated++;
+              } else {
+                results.skipped.push({ row: rowNo, name: label, reason: `Batch ${rowBatchNo} already exists with the same price` });
+                results.summary.skipped++;
+              }
+              continue;
+            }
+          }
+
           if (!batch) {
             if (needsRelocation) {
               const doc0 = await Medicine.findById(match._id);

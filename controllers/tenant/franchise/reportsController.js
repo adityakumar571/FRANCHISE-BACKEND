@@ -30,18 +30,19 @@ export const getSalesReport = asyncHandler(async (req, res) => {
       { $match: { invoiceDate: range, status: { $ne: 'Cancelled' } } },
       { $group: {
         _id: null,
-        totalSales:   { $sum: '$totalAmt' },
+        // returns are stored as negative totals, so keep them out of the sales total
+        totalSales:   { $sum: { $cond: ['$isReturn', 0, '$totalAmt'] } },
         totalReturns: { $sum: { $cond: ['$isReturn', { $abs: '$totalAmt' }, 0] } },
         totalDiscount:{ $sum: '$discountAmt' },
         totalGST:     { $sum: '$gstAmt' },
-        invoiceCount: { $sum: 1 },
-        paymentModes: { $push: '$paymentMode' },
+        invoiceCount: { $sum: { $cond: ['$isReturn', 0, 1] } },
+        paymentModes: { $push: { $cond: ['$isReturn', '$$REMOVE', '$paymentMode'] } },
       }},
     ]),
   ]);
 
   const kpi = kpiAgg[0] || {};
-  const netSales = (kpi.totalSales || 0) - (kpi.totalReturns || 0);
+  const netSales = +((kpi.totalSales || 0) - (kpi.totalReturns || 0)).toFixed(2);
 
   const paymentBreakdown = {};
   (kpi.paymentModes || []).forEach(m => { paymentBreakdown[m] = (paymentBreakdown[m] || 0) + 1; });
@@ -51,7 +52,7 @@ export const getSalesReport = asyncHandler(async (req, res) => {
       totalSales:   kpi.totalSales || 0,
       totalReturns: kpi.totalReturns || 0,
       netSales,
-      avgInvoice:   total ? +(netSales / total).toFixed(2) : 0,
+      avgInvoice:   kpi.invoiceCount ? +(kpi.totalSales / kpi.invoiceCount).toFixed(2) : 0,
       invoiceCount: kpi.invoiceCount || 0,
     },
     paymentBreakdown,

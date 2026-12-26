@@ -1,4 +1,5 @@
 /* eslint-disable */
+import mongoose from 'mongoose';
 import { getPagination, paginationMeta } from '../../../utils/pagination.js';
 import { asyncHandler } from '../../../utils/asyncHandler.js';
 import { apiResponse } from '../../../utils/apiResponse.js';
@@ -258,6 +259,128 @@ export const addCustomer = asyncHandler(async (req, res) => {
   }, 'Customer added successfully'));
 });
 
+// ── Batch picking shared by hold-bill resume and invoice creation ──
+const hasChosenBatch = (item) =>
+  (!!item.batchId && String(item.batchId) !== String(item.medicineId)) ||
+  (!!item.batchNo && item.batchNo !== '—');
+
+/** The batch chosen on a bill line: by batchId, else by batch number */
+const findChosenBatch = (batches, item) =>
+  batches.find((b) => String(b._id) === String(item.batchId)) ||
+  batches.find((b) => item.batchNo && String(b.batchNo).trim() === String(item.batchNo).trim());
+
+/** In-stock, unexpired batches of a medicine, earliest expiry first */
+const getUsableBatches = async (MedicineBatch, medicineId) => {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const batches = await MedicineBatch.find({ medicineId, qty: { $gt: 0 }, isActive: true })
+    .sort({ expiryDate: 1 }).lean();
+  return batches.filter((b) => !b.expiryDate || new Date(b.expiryDate) >= today);
+};
+
+/**
+ * Splits qty over batches: the chosen batch first, then FIFO.
+ * `used` (batchId → qty) carries what earlier lines of the same bill already took.
+ */
+const allocateBatches = (usable, item, used) => {
+  const chosen = findChosenBatch(usable, item);
+  const ordered = chosen ? [chosen, ...usable.filter((b) => b !== chosen)] : usable;
+  const parts = [];
+  let remaining = Number(item.qty) || 0;
+  for (const batch of ordered) {
+    if (remaining <= 0) break;
+    const id = String(batch._id);
+    const take = Math.min(remaining, (Number(batch.qty) || 0) - (used.get(id) || 0));
+    if (take <= 0) continue;
+    used.set(id, (used.get(id) || 0) + take);
+    parts.push({ batch, qty: take });
+    remaining -= take;
+  }
+  return { chosen, parts, missing: remaining };
+};
+
+/**
+ * Matches held items to current stock, so the cart shows the right MRP per batch.
+ * Every line first gets its own held batch. If that no longer covers the quantity,
+ * the rest becomes separate lines from other batches (FIFO), each at its own MRP.
+ */
+const resolveHoldItems = async (MedicineBatch, items = []) => {
+  const used = new Map();
+  const notices = [];
+  const lines = [];
+
+  // 1. Reserve each line's own batch before anyone's shortfall is filled
+  for (const item of items) {
+    const usable = item.medicineId ? await getUsableBatches(MedicineBatch, item.medicineId) : [];
+    const chosen = findChosenBatch(usable, item);
+    // An expired pick is kept as it is: the cashier must choose another batch, not us
+    let expired = false;
+    if (item.medicineId && !chosen && hasChosenBatch(item)) {
+      const inStock = await MedicineBatch.find({ medicineId: item.medicineId, qty: { $gt: 0 }, isActive: true }).lean();
+      expired = !!findChosenBatch(inStock, item);
+      if (expired) notices.push(`${item.medicineName || 'Medicine'}: batch ${item.batchNo} has expired — remove it and choose another batch`);
+    }
+    const own = chosen ? allocateBatches([chosen], item, used).parts : [];
+    lines.push({ item, usable, chosen, own, keep: expired || !usable.length });
+  }
+
+  // 2. Fill shortfalls and build one cart line per batch
+  const resolved = [];
+  for (const { item, usable, chosen, own, keep } of lines) {
+    if (keep) { resolved.push({ ...item }); continue; }
+    const name = item.medicineName || 'Medicine';
+    const wanted = Number(item.qty) || 0;
+    const short = wanted - own.reduce((s, p) => s + p.qty, 0);
+    const { parts: fill, missing } = allocateBatches(usable, { qty: short }, used);
+
+    for (const { batch, qty } of [...own, ...fill]) {
+      const heldMrp = Number(item.mrp) || 0;
+      const mrp = Number(batch.mrp) || heldMrp;
+      if (batch !== chosen && hasChosenBatch(item)) {
+        notices.push(`${name}: ${qty} taken from batch ${batch.batchNo} at ₹${mrp} (batch ${item.batchNo || '—'} is short)`);
+      } else if (mrp !== heldMrp) {
+        notices.push(`${name}: MRP of batch ${batch.batchNo} is now ₹${mrp} (was ₹${heldMrp})`);
+      }
+      const same = resolved.find((x) => x.batchId === String(batch._id));
+      const line = same || {
+        ...item,
+        batchId: String(batch._id),
+        batchNo: batch.batchNo,
+        exp: batch.expiryDate
+          ? new Date(batch.expiryDate).toLocaleDateString('en-IN', { month: '2-digit', year: 'numeric' }) : '',
+        stock: batch.qty,
+        mrp,
+        gstPct: batch !== chosen && batch.gst > 0 ? batch.gst : item.gstPct,
+        qty: 0,
+      };
+      line.qty += qty;
+      line.amount = +(line.mrp * line.qty * (1 - (Number(line.discountPct) || 0) / 100)).toFixed(2);
+      if (!same) resolved.push(line);
+    }
+    if (missing > 0) notices.push(`${name}: only ${wanted - missing} of ${wanted} in stock`);
+  }
+  return { items: resolved, notices };
+};
+
+/**
+ * One bill line has one MRP. Returns a message when a line's chosen batch is short
+ * and the rest would come from a batch with a different MRP, else null.
+ */
+const findPriceMismatch = async (MedicineBatch, items = []) => {
+  const used = new Map();
+  for (const item of items) {
+    if (!mongoose.isValidObjectId(item.medicineId)) continue;
+    const usable = await getUsableBatches(MedicineBatch, item.medicineId);
+    const { chosen, parts } = allocateBatches(usable, item, used);
+    if (!hasChosenBatch(item)) continue;
+    const mrp = chosen ? chosen.mrp : Number(item.mrp) || 0;
+    const other = parts.find((p) => p.batch !== chosen && p.batch.mrp !== mrp);
+    if (!other) continue;
+    const available = parts.filter((p) => p.batch === chosen).reduce((s, p) => s + p.qty, 0);
+    return `${item.medicineName || 'Medicine'}: batch ${item.batchNo || ''} has only ${available} left. Reduce its quantity and add batch ${other.batch.batchNo} (₹${other.batch.mrp}) separately`;
+  }
+  return null;
+};
+
 // ────────────────────────────────────────────────────────────────────────────
 // GET /api/franchise/pos/hold-bills
 // List all active hold bills for today
@@ -324,13 +447,15 @@ export const getHoldBillById = asyncHandler(async (req, res) => {
   if (!bill || !bill.isActive) {
     return res.status(404).json(new apiResponse(404, null, 'Hold bill not found'));
   }
+  const { items, notices } = await resolveHoldItems(getMedicineBatchModel(req.db), bill.items);
   return res.status(200).json(new apiResponse(200, {
     id:           bill._id,
     _id:          bill._id,
     holdId:       bill.holdId,
     customerName: bill.customerName,
     customerId:   bill.customerId || null,
-    items:        bill.items || [],
+    items,
+    notices, // batch changes the cashier should know about
     subtotal:     bill.subtotal,
     totalAmt:     bill.totalAmt,
     note:         bill.note,
@@ -352,6 +477,154 @@ export const deleteHoldBill = asyncHandler(async (req, res) => {
 // POST /api/franchise/pos/sales/invoice
 // Create a new sale invoice (main POS checkout)
 // ────────────────────────────────────────────────────────────────────────────
+// Expired stock must never be billed. Returns a message for the first item whose
+// chosen batch (or, if none was chosen, every batch in stock) has expired, else null.
+// A batch that expires today can still be sold.
+const findExpiredItem = async (MedicineBatch, items = []) => {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const isExpired = (b) => b.expiryDate && new Date(b.expiryDate) < today;
+  for (const item of items) {
+    if (!mongoose.isValidObjectId(item.medicineId)) continue;
+    const base = { medicineId: item.medicineId };
+    let candidates = [];
+    if (item.batchId && String(item.batchId) !== String(item.medicineId) && mongoose.isValidObjectId(item.batchId)) {
+      candidates = await MedicineBatch.find({ ...base, _id: item.batchId }).lean();
+    }
+    if (!candidates.length && item.batchNo && item.batchNo !== '—') {
+      candidates = await MedicineBatch.find({ ...base, batchNo: String(item.batchNo), qty: { $gt: 0 }, isActive: true }).lean();
+    }
+    if (!candidates.length) {
+      candidates = await MedicineBatch.find({ ...base, qty: { $gt: 0 }, isActive: true }).lean();
+    }
+    if (candidates.length && candidates.every(isExpired)) {
+      const b = candidates[0];
+      return `${item.medicineName || item.name || 'Medicine'}: batch ${b.batchNo} expired on ${new Date(b.expiryDate).toLocaleDateString('en-IN')} — remove it or choose another batch`;
+    }
+  }
+  return null;
+};
+
+/** Applies batch qty changes [{ batchNo, qty: ± }] to the embedded Medicine.batches[] too,
+ *  because every medicine save rebuilds currentStock from them. */
+const syncEmbeddedBatches = async (Medicine, medicineId, changes) => {
+  if (!changes.length) return;
+  try {
+    const norm = (v) => String(v || '').trim().toLowerCase();
+    const med = await Medicine.findById(medicineId);
+    let touched = false;
+    for (const c of changes) {
+      const eb = med?.batches?.find((x) => norm(x.batchNo) === norm(c.batchNo));
+      if (!eb) continue;
+      eb.availableQty = Math.max(0, (eb.availableQty ?? eb.quantity ?? 0) + c.qty);
+      touched = true;
+    }
+    if (touched) await med.save();
+  } catch (e) {
+    console.error('[POS] embedded batch sync failed:', e.message);
+  }
+};
+
+/**
+ * Takes the stock of every line of a saved sale: chosen batch first, then FIFO over
+ * unexpired batches. Updates currentStock, MedicineBatch and the embedded batches, and
+ * records on the invoice line which batches were used (needed for print and returns).
+ */
+const deductSaleStock = async (db, invoice) => {
+  const Medicine      = getMedicineModel(db);
+  const MedicineBatch = getMedicineBatchModel(db);
+  const SaleInvoice   = getSaleInvoiceModel(db);
+  for (let idx = 0; idx < invoice.items.length; idx++) {
+    const item = invoice.items[idx];
+    const qty = Number(item.qty) || 0;
+    if (!item.medicineId || qty <= 0) continue;
+
+    await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: -qty } });
+    const usable = await getUsableBatches(MedicineBatch, item.medicineId);
+    const taken = allocateBatches(usable, item, new Map()).parts
+      .map((p) => ({ batchId: p.batch._id, batchNo: p.batch.batchNo, qty: p.qty }));
+    if (!taken.length) continue;
+
+    for (const t of taken) await MedicineBatch.findByIdAndUpdate(t.batchId, { $inc: { qty: -t.qty } });
+    await syncEmbeddedBatches(Medicine, item.medicineId, taken.map((t) => ({ batchNo: t.batchNo, qty: -t.qty })));
+    try {
+      await SaleInvoice.updateOne({ _id: invoice._id }, { $set: {
+        [`items.${idx}.batchId`]: taken[0].batchId,
+        [`items.${idx}.batchNo`]: taken.map((t) => t.batchNo).join('+'),
+        [`items.${idx}.batchParts`]: taken,
+      } });
+    } catch (e) {
+      console.error('[POS] invoice batch update failed:', e.message);
+    }
+  }
+};
+
+/** Puts returned stock back into the batches it was sold from (mirror of deductSaleStock) */
+const restoreReturnStock = async (db, lines) => {
+  const Medicine      = getMedicineModel(db);
+  const MedicineBatch = getMedicineBatchModel(db);
+  for (const l of lines) {
+    if (!l.medicineId) continue;
+    await Medicine.findByIdAndUpdate(l.medicineId, { $inc: { currentStock: l._retQty } });
+
+    const back = []; // { batchId, batchNo, qty }
+    let left = l._retQty;
+    // a line sold from several batches: refill the last one first, skipping earlier returns
+    let skip = l._returnedBefore || 0;
+    const parts = l._batchParts || [];
+    for (const p of [...parts].reverse()) {
+      const skipped = Math.min(skip, p.qty);
+      skip -= skipped;
+      const qty = Math.min(left, p.qty - skipped);
+      if (qty <= 0) continue;
+      back.push({ batchId: p.batchId, batchNo: p.batchNo, qty });
+      left -= qty;
+    }
+    if (left > 0) {
+      // older bills have only the batch number ("A" or "A+B"); manual returns may have none
+      let batch = parts[0] && { _id: parts[0].batchId, batchNo: parts[0].batchNo };
+      const find = (f) => MedicineBatch.findOne({ medicineId: l.medicineId, isActive: true, ...f })
+        .sort({ expiryDate: 1 }).select('_id batchNo').lean();
+      if (!batch && l.batchNo) {
+        batch = await find({ batchNo: l.batchNo }) || await find({ batchNo: { $in: String(l.batchNo).split('+') } });
+      }
+      if (!batch) batch = await find({});
+      if (batch) back.push({ batchId: batch._id, batchNo: batch.batchNo, qty: left });
+    }
+
+    for (const b of back) await MedicineBatch.findByIdAndUpdate(b.batchId, { $inc: { qty: b.qty } });
+    await syncEmbeddedBatches(Medicine, l.medicineId, back);
+  }
+};
+
+/** Fills missing GST% / HSN on bill lines from the Medicine master. True if a GST% was filled. */
+const fillItemGst = async (Medicine, items) => {
+  let filled = false;
+  for (const item of items) {
+    if (!item.medicineId) continue;
+    const med = await Medicine.findById(item.medicineId).select('gstPercent gst hsnCode').lean().catch(() => null);
+    if (!med) continue;
+    if (!item.hsnCode) item.hsnCode = med.hsnCode || '';
+    const masterGst = medicineGstPct(med);
+    if (!(Number(item.gstPct) > 0) && masterGst > 0) {
+      item.gstPct = masterGst;
+      filled = true;
+    }
+  }
+  return filled;
+};
+
+const sumAmount = (items) => (items || []).reduce((s, i) => s + (Number(i.amount) || 0), 0);
+
+/** GST inside a bill (MRP includes GST); a bill-level discount is spread over the lines */
+const gstInBill = (items, payable) => {
+  const lineSum = sumAmount(items);
+  const share = lineSum > 0 ? payable / lineSum : 1;
+  return +items.reduce((s, i) => {
+    const pct = Number(i.gstPct) || 0;
+    return s + (Number(i.amount) || 0) * share * pct / (100 + pct);
+  }, 0).toFixed(2);
+};
+
 export const createSaleInvoice = asyncHandler(async (req, res) => {
   const {
     customerId, customerName, customerPhone,
@@ -361,41 +634,30 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
 
   if (!items?.length) return res.status(400).json(new apiResponse(400, null, 'Cart is empty'));
 
+  const expiredMsg = await findExpiredItem(getMedicineBatchModel(req.db), items);
+  if (expiredMsg) return res.status(400).json(new apiResponse(400, null, expiredMsg));
+  const priceMsg = await findPriceMismatch(getMedicineBatchModel(req.db), items);
+  if (priceMsg) return res.status(409).json(new apiResponse(409, null, priceMsg));
+
   const SaleInvoice = getSaleInvoiceModel(req.db);
   const Medicine    = getMedicineModel(req.db);
-  const MedicineBatch = getMedicineBatchModel(req.db);
   const Customer    = getCustomerModel(req.db);
 
   // GST% / HSN source of truth = Medicine master. If an item's gstPct is missing/zero
   // (and the medicine's rate is > 0), fill it from the master — the invoice is always
   // built on that medicine's own GST%, never a fixed rate.
   let finalGstAmt = Number(gstAmt) || 0;
-  let finalTotalAmt = Number(totalAmt) || 0;
-  {
-    let enrichedDelta = 0;
-    for (const item of items) {
-      if (!item.medicineId) continue;
-      const med = await Medicine.findById(item.medicineId).select('gstPercent gst hsnCode').lean().catch(() => null);
-      if (!med) continue;
-      if (!item.hsnCode) item.hsnCode = med.hsnCode || '';
-      const masterGst = medicineGstPct(med);
-      const sentGst = Number(item.gstPct) || 0;
-      if (!(sentGst > 0) && masterGst > 0) {
-        item.gstPct = masterGst;
-        enrichedDelta += (Number(item.amount) || 0) * (masterGst - sentGst) / 100;
-      }
-    }
-    if (enrichedDelta !== 0) {
-      finalGstAmt = +(finalGstAmt + enrichedDelta).toFixed(2);
-      finalTotalAmt = +(finalTotalAmt + enrichedDelta).toFixed(2);
-    }
+  const finalTotalAmt = Number(totalAmt) || 0;
+  if (await fillItemGst(Medicine, items)) {
+    // MRP includes GST: a filled-in rate changes the GST share, never the total.
+    const payable = (Number(subtotal) || sumAmount(items)) - (Number(discountAmt) || 0);
+    finalGstAmt = gstInBill(items, payable);
   }
 
   // Generate invoice number
   const today     = new Date();
   const year      = today.getFullYear();
-  const count     = await SaleInvoice.countDocuments();
-  const invoiceNo = `INV-${year}-${String(count + 1).padStart(4, '0')}`;
+  const invoiceNo = await nextDocNo(SaleInvoice, `INV-${year}-`);
 
   const invoice = await SaleInvoice.create({
     invoiceNo, invoiceDate: today,
@@ -405,65 +667,7 @@ export const createSaleInvoice = asyncHandler(async (req, res) => {
     cashierName: 'Admin', status: 'Completed', notes,
   });
 
-  // Deduct stock — the batch selected on the frontend is deducted FIRST;
-  // if qty exceeds that batch, the rest comes from the oldest (FIFO, earliest expiry) batches.
-  // Previously the selected batch was ignored and stock always came from the oldest batch.
-  for (let idx = 0; idx < items.length; idx++) {
-    const item = items[idx];
-    if (!item.medicineId) continue;
-    let remaining = Number(item.qty) || 0;
-    if (remaining <= 0) continue;
-
-    await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: -remaining } });
-
-    const today = new Date(); today.setHours(0, 0, 0, 0);
-    const batches = await MedicineBatch.find({ medicineId: item.medicineId, qty: { $gt: 0 }, isActive: true })
-      .sort({ expiryDate: 1 }).lean();
-    // expired batches are never sold — FIFO only over usable batches
-    let ordered = batches.filter((b) => !b.expiryDate || new Date(b.expiryDate) >= today);
-    if (item.batchId && String(item.batchId) !== String(item.medicineId)) {
-      const sel = ordered.find((b) => String(b._id) === String(item.batchId));
-      if (sel) ordered = [sel, ...ordered.filter((b) => b !== sel)];
-    }
-
-    const deducted = []; // { batchId, batchNo, qty }
-    for (const b of ordered) {
-      if (remaining <= 0) break;
-      const take = Math.min(remaining, Number(b.qty) || 0);
-      if (take <= 0) continue;
-      await MedicineBatch.findByIdAndUpdate(b._id, { $inc: { qty: -take } });
-      deducted.push({ batchId: b._id, batchNo: b.batchNo, qty: take });
-      remaining -= take;
-    }
-
-    if (deducted.length) {
-      // also sync embedded batches (Medicine.batches[].availableQty),
-      // otherwise the next save rebuilds currentStock from the old embedded stock
-      try {
-        const medDoc = await Medicine.findById(item.medicineId);
-        if (medDoc && Array.isArray(medDoc.batches) && medDoc.batches.length) {
-          for (const d of deducted) {
-            const eb = medDoc.batches.find(
-              (x) => String(x.batchNo || '').trim().toLowerCase() === String(d.batchNo || '').trim().toLowerCase()
-            );
-            if (eb) eb.availableQty = Math.max(0, (eb.availableQty ?? eb.quantity ?? 0) - d.qty);
-          }
-          await medDoc.save();
-        }
-      } catch (e) {
-        console.error('[createSaleInvoice] embedded batch sync failed:', e.message);
-      }
-      // record the batch actually deducted on the invoice (keeps print/return correct)
-      try {
-        await SaleInvoice.updateOne(
-          { _id: invoice._id },
-          { $set: { [`items.${idx}.batchId`]: deducted[0].batchId, [`items.${idx}.batchNo`]: deducted.map((d) => d.batchNo).join('+') } }
-        );
-      } catch (e) {
-        console.error('[createSaleInvoice] invoice batch update failed:', e.message);
-      }
-    }
-  }
+  await deductSaleStock(req.db, invoice);
 
   // Update customer totals
   if (customerId) {
@@ -631,6 +835,13 @@ export const getSaleInvoiceByNo = asyncHandler(async (req, res) => {
     status:    { $nin: ['Returned', 'Cancelled'] },
   }).lean();
   if (!invoice) return res.status(404).json(new apiResponse(404, null, 'Invoice not found'));
+  // what the return / exchange screens may refund — same numbers the server will use
+  const { returned, rateOf } = await getReturnState(SaleInvoice, invoice);
+  invoice.items = (invoice.items || []).map((it) => ({
+    ...it,
+    refundRate:    rateOf(it),
+    returnableQty: Math.max(0, (Number(it.qty) || 0) - (returned[lineKey(it)] || 0)),
+  }));
   return res.status(200).json(new apiResponse(200, invoice, 'Invoice fetched'));
 });
 
@@ -650,13 +861,107 @@ const nextDocNo = async (Model, prefix) => {
   return `${prefix}${Date.now()}`;
 };
 
+const round2 = (n) => Math.round(n * 100) / 100;
+const nameKey = (i) => String(i.medicineName || '').trim().toLowerCase();
+const lineKey = (i) => `${nameKey(i)}|${String(i.batchNo || '').trim().toLowerCase()}`;
+
+/** Earlier returns of an invoice, and the price per unit the customer really paid */
+const getReturnState = async (SaleInvoice, original) => {
+  const prev = await SaleInvoice.find({ isReturn: true, originalInvoiceNo: original.invoiceNo, status: { $ne: 'Cancelled' } }).lean();
+  const returned = {}; // lineKey → qty
+  prev.forEach((r) => (r.items || []).forEach((it) => {
+    returned[lineKey(it)] = (returned[lineKey(it)] || 0) + Math.abs(Number(it.qty) || 0);
+  }));
+  // bill-level discount and round-off are spread over the lines
+  const lineSum = sumAmount(original.items);
+  const share = lineSum > 0 ? (Number(original.totalAmt) || 0) / lineSum : 0;
+  const sumTotal = (list) => list.reduce((s, r) => s + Math.abs(Number(r.totalAmt) || 0), 0);
+  return {
+    returned,
+    rateOf: (it) => (Number(it.qty) ? Math.abs((Number(it.amount) || 0) / Number(it.qty)) * share : 0),
+    refundLeft: Math.max(0, round2((Number(original.totalAmt) || 0) - sumTotal(prev))),
+    // exchanges are settled in cash, only plain returns were set off against the due
+    dueLeft: Math.max(0, (Number(original.dueAmt) || 0) - sumTotal(prev.filter((r) => String(r.invoiceNo).startsWith('RTN-')))),
+  };
+};
+
+/** Validates return items (against the original bill when given) and prices them */
+const prepareReturn = async (db, original, items) => {
+  const Medicine = getMedicineModel(db);
+  const state = original ? await getReturnState(getSaleInvoiceModel(db), original) : null;
+  const lines = [];
+  const errors = [];
+  let refundLeft = state ? state.refundLeft : Infinity;
+
+  for (const raw of items) {
+    const retQty = Math.abs(parseInt(raw.retQty ?? raw.qty, 10) || 0);
+    if (retQty <= 0) continue;
+
+    let medicineId = raw.medicineId || null;
+    let rate = Number(raw.mrp) || 0;
+    let gstPct = Number(raw.gstPct) || 0;
+    let sold = null;
+    let returnedBefore = 0;
+
+    if (original) {
+      // match original line by medicineId → name+batch → name
+      sold = (original.items || []).find(it => raw.medicineId && String(it.medicineId) === String(raw.medicineId) && (!raw.batchNo || String(it.batchNo || '') === String(raw.batchNo)))
+          || (original.items || []).find(it => nameKey(it) === nameKey(raw) && String(it.batchNo || '') === String(raw.batchNo || ''))
+          || (original.items || []).find(it => nameKey(it) === nameKey(raw));
+      if (!sold) { errors.push(`${raw.medicineName || 'Item'} was not sold on ${original.invoiceNo}`); continue; }
+
+      const k = lineKey(sold);
+      returnedBefore = state.returned[k] || 0;
+      const remaining = Math.abs(Number(sold.qty) || 0) - returnedBefore;
+      if (retQty > remaining) {
+        errors.push(`${sold.medicineName}: only ${Math.max(0, remaining)} can be returned (sold ${sold.qty}, already returned ${returnedBefore})`);
+        continue;
+      }
+      state.returned[k] = returnedBefore + retQty;
+      medicineId = sold.medicineId || medicineId;
+      rate = state.rateOf(sold);
+      gstPct = Number(sold.gstPct) || 0;
+    } else if (!medicineId && raw.medicineName) {
+      // Manual return without invoice → resolve medicine by name so stock is restored
+      const med = await Medicine.findOne({ name: new RegExp(`^${escapeRegex(String(raw.medicineName).trim())}$`, 'i') }).select('_id').lean();
+      medicineId = med?._id || null;
+    }
+
+    // never refund more than what was paid on the bill
+    const amount = Math.min(round2(rate * retQty), refundLeft);
+    refundLeft = round2(refundLeft - amount);
+    lines.push({
+      medicineId: medicineId || undefined,
+      medicineName: sold?.medicineName || raw.medicineName,
+      batchId: sold?.batchId,
+      batchNo: sold?.batchNo || raw.batchNo || undefined,
+      expiryDate: sold?.expiryDate,
+      hsnCode: sold?.hsnCode,
+      qty: -retQty,
+      mrp: Number(sold?.mrp ?? raw.mrp) || rate,
+      gstPct,
+      amount: -amount,
+      _retQty: retQty,
+      _amount: amount,
+      _returnedBefore: returnedBefore,
+      _batchParts: sold?.batchParts,
+    });
+  }
+
+  const total = round2(lines.reduce((s, l) => s + l._amount, 0));
+  return {
+    lines, errors, total,
+    gstAmt: gstInBill(lines, -total),
+    dueLeft: state?.dueLeft || 0,
+    docItems: lines.map(({ _retQty, _amount, _returnedBefore, _batchParts, ...l }) => l),
+  };
+};
+
 export const createReturnBill = asyncHandler(async (req, res) => {
   const { originalInvoiceNo, items, reason, customerName } = req.body;
   if (!items?.length) return res.status(400).json(new apiResponse(400, null, 'Return items are required'));
 
   const SaleInvoice   = getSaleInvoiceModel(req.db);
-  const Medicine      = getMedicineModel(req.db);
-  const MedicineBatch = getMedicineBatchModel(req.db);
   const Customer      = getCustomerModel(req.db);
 
   // ── Validate against the ORIGINAL invoice (when given) ──
@@ -666,74 +971,10 @@ export const createReturnBill = asyncHandler(async (req, res) => {
     if (!original) return res.status(404).json(new apiResponse(404, null, `Invoice ${originalInvoiceNo} not found`));
   }
 
-  const keyOf = (i) => `${String(i.medicineId || '')}|${String(i.medicineName || '').trim().toLowerCase()}|${String(i.batchNo || '').trim().toLowerCase()}`;
-  const nameKey = (i) => String(i.medicineName || '').trim().toLowerCase();
-
-  // Already-returned qty per line for this invoice
-  const alreadyReturned = {};
-  if (original) {
-    const prev = await SaleInvoice.find({ isReturn: true, originalInvoiceNo: original.invoiceNo }).lean();
-    prev.forEach(r => (r.items || []).forEach(it => {
-      const k = nameKey(it) + '|' + String(it.batchNo || '').trim().toLowerCase();
-      alreadyReturned[k] = (alreadyReturned[k] || 0) + Math.abs(Number(it.qty) || 0);
-    }));
-  }
-
-  const lines = [];
-  const errors = [];
-  for (const raw of items) {
-    const retQty = Math.abs(parseInt(raw.retQty ?? raw.qty, 10) || 0);
-    if (retQty <= 0) continue;
-
-    let medicineId = raw.medicineId || null;
-    let rate = Number(raw.mrp) || 0;
-    let gstPct = Number(raw.gstPct) || 0;
-    let sold = null;
-
-    if (original) {
-      // match original line by medicineId → name+batch → name
-      sold = (original.items || []).find(it => raw.medicineId && String(it.medicineId) === String(raw.medicineId) && (!raw.batchNo || String(it.batchNo || '') === String(raw.batchNo)))
-          || (original.items || []).find(it => nameKey(it) === nameKey(raw) && String(it.batchNo || '') === String(raw.batchNo || ''))
-          || (original.items || []).find(it => nameKey(it) === nameKey(raw));
-      if (!sold) { errors.push(`${raw.medicineName || 'Item'} was not sold on ${original.invoiceNo}`); continue; }
-
-      const k = nameKey(sold) + '|' + String(sold.batchNo || '').trim().toLowerCase();
-      const remaining = Math.abs(Number(sold.qty) || 0) - (alreadyReturned[k] || 0);
-      if (retQty > remaining) {
-        errors.push(`${sold.medicineName}: only ${Math.max(0, remaining)} can be returned (sold ${sold.qty}, already returned ${alreadyReturned[k] || 0})`);
-        continue;
-      }
-      alreadyReturned[k] = (alreadyReturned[k] || 0) + retQty;
-      medicineId = medicineId || sold.medicineId || null;
-      // refund at the price actually charged (after item discount)
-      const soldQty = Math.abs(Number(sold.qty) || 0);
-      rate = soldQty > 0 && Number(sold.amount) ? Math.abs(Number(sold.amount)) / soldQty : Number(sold.mrp) || rate;
-      gstPct = Number(sold.gstPct) || gstPct;
-    } else if (!medicineId && raw.medicineName) {
-      // Manual return without invoice → resolve medicine by name so stock is restored
-      const med = await Medicine.findOne({ name: new RegExp(`^${escapeRegex(String(raw.medicineName).trim())}$`, 'i') }).select('_id').lean();
-      medicineId = med?._id || null;
-    }
-
-    const amount = Math.round(rate * retQty * 100) / 100;
-    lines.push({
-      medicineId: medicineId || undefined,
-      medicineName: sold?.medicineName || raw.medicineName,
-      batchNo: sold?.batchNo || raw.batchNo || undefined,
-      expiryDate: sold?.expiryDate,
-      qty: -retQty,
-      mrp: Number(sold?.mrp ?? raw.mrp) || rate,
-      gstPct,
-      amount: -amount,
-      _retQty: retQty,
-      _amount: amount,
-    });
-  }
-
+  const { lines, errors, total: totalReturnAmt, gstAmt, dueLeft, docItems } = await prepareReturn(req.db, original, items);
   if (errors.length) return res.status(400).json(new apiResponse(400, { errors }, errors.join('; ')));
   if (!lines.length) return res.status(400).json(new apiResponse(400, null, 'Enter a return quantity for at least one item'));
 
-  const totalReturnAmt = Math.round(lines.reduce((s, l) => s + l._amount, 0) * 100) / 100;
   const year = new Date().getFullYear();
   const invoiceNo = await nextDocNo(SaleInvoice, `RTN-${year}-`);
 
@@ -742,8 +983,9 @@ export const createReturnBill = asyncHandler(async (req, res) => {
     customerId: original?.customerId,
     customerName: original?.customerName || customerName || 'Walk-in Customer',
     customerPhone: original?.customerPhone,
-    items: lines.map(({ _retQty, _amount, ...l }) => l),
+    items: docItems,
     subtotal: -totalReturnAmt,
+    gstAmt,
     totalAmt: -totalReturnAmt,
     paymentMode: original?.paymentMode && original.paymentMode !== 'Split' ? original.paymentMode : 'Cash',
     isReturn: true, status: 'Returned',
@@ -752,20 +994,11 @@ export const createReturnBill = asyncHandler(async (req, res) => {
     notes: `Return for ${original?.invoiceNo || originalInvoiceNo || '—'} — ${reason || ''}`,
   });
 
-  // ── Restore stock (mirror of sale: currentStock + MedicineBatch) ──
-  for (const l of lines) {
-    if (!l.medicineId) continue;
-    await Medicine.findByIdAndUpdate(l.medicineId, { $inc: { currentStock: l._retQty } });
-    const batchFilter = { medicineId: l.medicineId, isActive: true };
-    if (l.batchNo) batchFilter.batchNo = l.batchNo;
-    const batch = await MedicineBatch.findOne(batchFilter).sort({ expiryDate: 1 }).select('_id').lean();
-    if (batch) await MedicineBatch.findByIdAndUpdate(batch._id, { $inc: { qty: l._retQty } });
-  }
+  await restoreReturnStock(req.db, lines);
 
   // ── Customer: reduce outstanding first, then lifetime purchase ──
   if (original?.customerId) {
-    const due = Math.max(0, Number(original.dueAmt) || 0);
-    const dueReduce = Math.min(due, totalReturnAmt);
+    const dueReduce = Math.min(dueLeft, totalReturnAmt);
     await Customer.findByIdAndUpdate(original.customerId, {
       $inc: { totalPurchase: -totalReturnAmt, dueAmount: -dueReduce },
     });
@@ -783,55 +1016,73 @@ export const createReturnBill = asyncHandler(async (req, res) => {
 // Exchange bill — return old + create new sale
 // ────────────────────────────────────────────────────────────────────────────
 export const createExchangeBill = asyncHandler(async (req, res) => {
-  const { returnItems, newItems, totalReturnAmt, totalNewAmt, paymentMode, originalInvoiceNo } = req.body;
+  const { returnItems, newItems, paymentMode = 'Cash', originalInvoiceNo } = req.body;
+  if (!returnItems?.length || !newItems?.length) {
+    return res.status(400).json(new apiResponse(400, null, 'Add both return and new items'));
+  }
 
-  const SaleInvoice = getSaleInvoiceModel(req.db);
-  const Medicine    = getMedicineModel(req.db);
+  const SaleInvoice   = getSaleInvoiceModel(req.db);
+  const Medicine      = getMedicineModel(req.db);
+  const MedicineBatch = getMedicineBatchModel(req.db);
+  const Customer      = getCustomerModel(req.db);
 
-  // Create return
-  const year     = new Date().getFullYear();
-  const retCount = await SaleInvoice.countDocuments({ isReturn: true });
-  const returnNo = `EXC-RTN-${year}-${String(retCount + 1).padStart(4, '0')}`;
+  // ── Check everything first, so a refused exchange changes nothing ──
+  let original = null;
+  if (originalInvoiceNo && String(originalInvoiceNo).trim()) {
+    original = await SaleInvoice.findOne({ invoiceNo: String(originalInvoiceNo).trim(), isReturn: { $ne: true } }).lean();
+    if (!original) return res.status(404).json(new apiResponse(404, null, `Invoice ${originalInvoiceNo} not found`));
+  }
+  const expiredMsg = await findExpiredItem(MedicineBatch, newItems);
+  if (expiredMsg) return res.status(400).json(new apiResponse(400, null, expiredMsg));
+  const priceMsg = await findPriceMismatch(MedicineBatch, newItems);
+  if (priceMsg) return res.status(409).json(new apiResponse(409, null, priceMsg));
 
-  await SaleInvoice.create({
-    invoiceNo: returnNo, invoiceDate: new Date(),
-    customerName: 'Exchange Return',
-    items: returnItems.map(i => ({ ...i, qty: -(i.qty), amount: -(i.amount) })),
-    totalAmt: -totalReturnAmt, isReturn: true, status: 'Returned',
+  const ret = await prepareReturn(req.db, original, returnItems);
+  if (ret.errors.length) return res.status(400).json(new apiResponse(400, { errors: ret.errors }, ret.errors.join('; ')));
+  if (!ret.lines.length) return res.status(400).json(new apiResponse(400, null, 'Enter a return quantity for at least one item'));
+
+  await fillItemGst(Medicine, newItems);
+  const totalNewAmt = round2(sumAmount(newItems));
+
+  // ── Return part ──
+  const year = new Date().getFullYear();
+  const returnInvoice = await SaleInvoice.create({
+    invoiceNo: await nextDocNo(SaleInvoice, `EXC-RTN-${year}-`), invoiceDate: new Date(),
+    customerId: original?.customerId,
+    customerName: original?.customerName || 'Exchange Return',
+    customerPhone: original?.customerPhone,
+    items: ret.docItems,
+    subtotal: -ret.total, gstAmt: ret.gstAmt, totalAmt: -ret.total,
+    paymentMode, isReturn: true, status: 'Returned',
+    originalInvoiceNo: original?.invoiceNo,
+    returnReason: 'Exchange',
     notes: `Exchange return for ${originalInvoiceNo || '—'}`,
   });
+  await restoreReturnStock(req.db, ret.lines);
 
-  // Re-add return stock
-  for (const item of returnItems) {
-    if (item.medicineId) {
-      await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: item.qty } });
-    }
-  }
-
-  // Create new sale
-  const saleCount = await SaleInvoice.countDocuments();
-  const saleNo    = `INV-${year}-${String(saleCount + 1).padStart(4, '0')}`;
-
+  // ── New sale part ──
   const newSale = await SaleInvoice.create({
-    invoiceNo: saleNo, invoiceDate: new Date(),
-    customerName: 'Walk-in Customer',
+    invoiceNo: await nextDocNo(SaleInvoice, `INV-${year}-`), invoiceDate: new Date(),
+    customerId: original?.customerId,
+    customerName: original?.customerName || 'Walk-in Customer',
+    customerPhone: original?.customerPhone,
     items: newItems,
-    totalAmt: totalNewAmt, paymentMode, status: 'Completed',
+    subtotal: totalNewAmt, gstAmt: gstInBill(newItems, totalNewAmt), totalAmt: totalNewAmt,
+    paymentMode, paidAmt: totalNewAmt, cashierName: 'Admin', status: 'Completed',
     notes: `Exchange for ${originalInvoiceNo || '—'}`,
   });
+  await deductSaleStock(req.db, newSale);
 
-  // Deduct new sale stock
-  for (const item of newItems) {
-    if (item.medicineId) {
-      await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: -item.qty } });
-    }
+  const netPayable = round2(totalNewAmt - ret.total);
+  if (original?.customerId) {
+    await Customer.findByIdAndUpdate(original.customerId, { $inc: { totalPurchase: netPayable } });
   }
-
-  const netPayable = totalNewAmt - totalReturnAmt;
 
   return res.status(201).json(new apiResponse(201, {
     newInvoiceId:  newSale._id,
     newInvoiceNo:  newSale.invoiceNo,
+    returnNo:      returnInvoice.invoiceNo,
+    returnAmt:     ret.total,
     netPayable,
   }, 'Exchange processed successfully'));
 });
@@ -843,19 +1094,28 @@ export const createExchangeBill = asyncHandler(async (req, res) => {
 export const createCreditSale = asyncHandler(async (req, res) => {
   const { customerId, customerName, items, totalAmt, creditAmt, notes } = req.body;
   if (!customerId) return res.status(400).json(new apiResponse(400, null, 'Customer is required for credit sale'));
+  if (!items?.length) return res.status(400).json(new apiResponse(400, null, 'Cart is empty'));
+
+  const expiredMsg = await findExpiredItem(getMedicineBatchModel(req.db), items);
+  if (expiredMsg) return res.status(400).json(new apiResponse(400, null, expiredMsg));
+  const priceMsg = await findPriceMismatch(getMedicineBatchModel(req.db), items);
+  if (priceMsg) return res.status(409).json(new apiResponse(409, null, priceMsg));
 
   const SaleInvoice = getSaleInvoiceModel(req.db);
   const Customer    = getCustomerModel(req.db);
   const Medicine    = getMedicineModel(req.db);
 
   const year  = new Date().getFullYear();
-  const count = await SaleInvoice.countDocuments();
-  const invoiceNo = `INV-${year}-${String(count + 1).padStart(4, '0')}`;
+  const invoiceNo = await nextDocNo(SaleInvoice, `INV-${year}-`);
+  await fillItemGst(Medicine, items);
+  const subtotal = round2(sumAmount(items));
 
   const invoice = await SaleInvoice.create({
     invoiceNo, invoiceDate: new Date(),
     customerId, customerName,
-    items,
+    items, subtotal,
+    discountAmt: Math.max(0, round2(subtotal - totalAmt)),
+    gstAmt: gstInBill(items, totalAmt),
     totalAmt, paymentMode: 'Credit',
     paidAmt: totalAmt - creditAmt,
     dueAmt: creditAmt,
@@ -865,12 +1125,7 @@ export const createCreditSale = asyncHandler(async (req, res) => {
   // Update customer due
   await Customer.findByIdAndUpdate(customerId, { $inc: { dueAmount: creditAmt, totalPurchase: totalAmt } });
 
-  // Deduct stock
-  for (const item of items) {
-    if (item.medicineId) {
-      await Medicine.findByIdAndUpdate(item.medicineId, { $inc: { currentStock: -item.qty } });
-    }
-  }
+  await deductSaleStock(req.db, invoice);
 
   return res.status(201).json(new apiResponse(201, {
     invoiceId: invoice._id,
@@ -904,17 +1159,17 @@ export const getDayClosingSummary = asyncHandler(async (req, res) => {
     ]),
     SaleInvoice.aggregate([
       { $match: { invoiceDate: { $gte: todayStart, $lte: todayEnd }, isReturn: true } },
-      { $group: { _id: null, total: { $sum: { $abs: '$totalAmt' } }, count: { $sum: 1 } } },
+      { $group: { _id: null, total: { $sum: { $abs: '$totalAmt' } }, count: { $sum: 1 }, cash: { $sum: { $cond: [{ $eq: ['$paymentMode', 'Cash'] }, { $abs: '$totalAmt' }, 0] } } } },
     ]),
   ]);
 
   const sales   = salesAgg[0]  || { total: 0, count: 0, cash: 0, upi: 0, card: 0, credit: 0 };
-  const returns = returnAgg[0] || { total: 0, count: 0 };
+  const returns = returnAgg[0] || { total: 0, count: 0, cash: 0 };
 
   const openingCash = 5000; // Could come from previous day closing
   const expenses    = 0;
   const netSales    = sales.total - returns.total;
-  const expectedCash = openingCash + sales.cash - expenses;
+  const expectedCash = openingCash + sales.cash - returns.cash - expenses;
 
   const today = new Date();
   return res.status(200).json(new apiResponse(200, {
@@ -964,15 +1219,15 @@ export const submitDayClosing = asyncHandler(async (req, res) => {
     ]),
     SaleInvoice.aggregate([
       { $match: { invoiceDate: { $gte: todayStart, $lte: todayEnd }, isReturn: true } },
-      { $group: { _id: null, total: { $sum: { $abs: '$totalAmt' } } } },
+      { $group: { _id: null, total: { $sum: { $abs: '$totalAmt' } }, cash: { $sum: { $cond: [{ $eq: ['$paymentMode', 'Cash'] }, { $abs: '$totalAmt' }, 0] } } } },
     ]),
   ]);
 
   const sales   = salesAgg[0]  || { total: 0, count: 0, cash: 0, upi: 0, card: 0 };
-  const returns = returnAgg[0] || { total: 0 };
+  const returns = returnAgg[0] || { total: 0, cash: 0 };
   const openingCash   = 5000;
   const expenses      = 0;
-  const expectedCash  = openingCash + sales.cash - expenses;
+  const expectedCash  = openingCash + sales.cash - returns.cash - expenses;
   const cashDiff      = (parseFloat(physicalCash) || 0) - expectedCash;
 
   const closing = await DayClosing.create({

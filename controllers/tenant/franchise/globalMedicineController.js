@@ -174,7 +174,7 @@ export const importGlobalMedicine = asyncHandler(async (req, res) => {
       // Pricing (can be customized)
       mrp: customMrp || globalMed.mrp,
       purchasePrice: globalMed.purchasePrice || 0,
-      gstPercent: globalMed.gstPercent || 12,
+      gstPercent: globalMed.gstPercent ?? 12, // 0% is valid
 
       // Tenant-specific fields
       counterId: counterId || null,
@@ -317,6 +317,7 @@ export const bulkImportGlobalMedicines = asyncHandler(async (req, res) => {
           category: globalMed.sub_category || globalMed.category,
           company: globalMed.manufacturer || globalMed.company,
           mrp: customPricing[globalMedId] || globalMed.mrp,
+          gstPercent: globalMed.gstPercent ?? 12,
           counterId: defaultCounterId || null,
           linkedGlobalMedicineId: globalMedId,
           isLinkedToGlobal: true,
@@ -624,7 +625,7 @@ export const bulkImportAllGlobalMedicines = asyncHandler(async (req, res) => {
       isActive: true,
     })
       .select(
-        "_id medicine_id name generic_name brand_names manufacturer medical_system mrp sub_category category strength formulation"
+        "_id medicine_id name generic_name brand_names manufacturer medical_system mrp gstPercent sub_category category strength formulation"
       )
       .lean();
 
@@ -681,7 +682,7 @@ export const bulkImportAllGlobalMedicines = asyncHandler(async (req, res) => {
       category: globalMed.sub_category || globalMed.category,
       company: globalMed.manufacturer,
       mrp: globalMed.mrp,
-      gstPercent: 12,
+      gstPercent: globalMed.gstPercent ?? 12,
       linkedGlobalMedicineId: globalMed._id,
       isLinkedToGlobal: true,
       globalMedicineData: {

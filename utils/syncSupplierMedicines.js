@@ -42,7 +42,7 @@ export async function syncMedicineToAllFranchises(supplier, medicine) {
         const LWR = getLiveWholesaleRateModel(tenantConn)
         
         // Calculate effective rate with GST
-        const gstPercent = medicine.gstPercent || 12
+        const gstPercent = medicine.gstPercent ?? 12 // 0% is valid
         const gstAmount = (medicine.supplierPrice * gstPercent) / 100
         const effectiveRate = medicine.supplierPrice + gstAmount
         
@@ -123,6 +123,15 @@ export async function syncMedicineToAllFranchises(supplier, medicine) {
             company: medicine.manufacturer || supplier.companyName,
             // Note: We DON'T update currentStock - that's managed by franchise
           })
+          // batches holding a copy of the old GST% follow the new one (billing reads it)
+          const oldGst = existingMedicine.gstPercent
+          if (oldGst > 0 && oldGst !== gstPercent) {
+            const { getMedicineBatchModel } = await import('../models/tenant/franchise/MedicineBatch.model.js')
+            await getMedicineBatchModel(tenantConn).updateMany(
+              { medicineId: existingMedicine._id, gst: oldGst },
+              { $set: { gst: gstPercent } }
+            )
+          }
           console.log(`[SYNC] ✓ Updated medicine in ${franchise.subdomain}`)
         }
         

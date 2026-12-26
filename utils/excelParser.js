@@ -236,5 +236,8 @@ export const toSuperadminRow = (row) => {
   out.medicine_id   = str(row.medicine_id)   || pick("medicineId");
   const mrp = row.mrp ?? pick("mrp");
   out.mrp = mrp === undefined ? undefined : String(mrp).replace(/[₹,\s]/g, "");
+  // 0% is a valid rate; blank or invalid → undefined, so the model default applies
+  const gst = parseFloat(String(row.gst ?? pick("gst") ?? "").replace("%", ""));
+  out.gstPercent = gst >= 0 && gst <= 28 ? gst : undefined;
   return out;
 };

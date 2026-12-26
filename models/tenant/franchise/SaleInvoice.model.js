@@ -5,6 +5,8 @@ const SaleItemSchema = new mongoose.Schema({
   medicineName: { type: String },
   batchId:      { type: mongoose.Schema.Types.ObjectId, ref: 'MedicineBatch' },
   batchNo:      { type: String },
+  // batches the stock really came from (a line can use more than one)
+  batchParts:   { type: [{ _id: false, batchId: { type: mongoose.Schema.Types.ObjectId, ref: 'MedicineBatch' }, batchNo: String, qty: Number }], default: undefined },
   expiryDate:   { type: Date },
   qty:          { type: Number, required: true },
   mrp:          { type: Number, required: true },

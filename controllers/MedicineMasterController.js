@@ -12,6 +12,88 @@ import { getMedicineModel } from "../models/tenant/franchise/Medicine.model.js";
 import xlsx from "xlsx";
 import mongoose from "mongoose";
 import { escapeRegex } from '../utils/wholesalePricing.js';
+import { norm } from "../utils/bulkUploadJobs.js";
+
+// ── Duplicate check for the global master ──
+// The same salt from another company, brand, strength or pack is a different medicine,
+// so all of these must match. Case, spaces and punctuation are ignored ("500 mg" = "500MG").
+const squash = (v) => norm(v).replace(/ /g, "");
+const brandList = (b) => (Array.isArray(b) ? b : String(b ?? "").split(","));
+const globalMedicineKey = (m) =>
+  [
+    m.strength,
+    m.packSize,
+    m.formulation,
+    m.manufacturer,
+    brandList(m.brand_names).map(squash).filter(Boolean).sort().join(","),
+  ]
+    .map(squash)
+    .join("|");
+
+/**
+ * Same rule for Excel uploads: loads the master once, then checks rows in memory.
+ * check(med, rowNo) returns the skip reason, or null and remembers the row, so
+ * repeats inside the file are caught too.
+ */
+const createDuplicateChecker = async (Medicine) => {
+  const ids = new Map(); // medicine_id → where it is used
+  const keys = new Map(); // name + details → where it exists
+  const keysWithoutPack = new Set(); // older uploads did not save the pack size
+  const keyOf = (m) => {
+    const raw = String(m.generic_name ?? "").trim().toLowerCase();
+    // norm() drops non-Latin letters, so keep the raw name when nothing else is left
+    return `${squash(raw) || raw}|${globalMedicineKey(m)}`;
+  };
+
+  const cursor = Medicine.find({ isGlobal: true })
+    .select("medicine_id generic_name strength packSize formulation manufacturer brand_names")
+    .lean().cursor();
+  for await (const m of cursor) {
+    const id = String(m.medicine_id ?? "").trim();
+    if (id) ids.set(id, `"${m.generic_name}" in the master`);
+    const key = keyOf(m);
+    keys.set(key, "the master");
+    if (!squash(m.packSize)) keysWithoutPack.add(key);
+  }
+
+  return (med, rowNo) => {
+    const id = String(med.medicine_id ?? "").trim();
+    const key = keyOf(med);
+    if (keys.has(key)) return `Duplicate: already in ${keys.get(key)}`;
+    if (keysWithoutPack.has(keyOf({ ...med, packSize: "" })))
+      return "Duplicate: already in the master (saved there without a pack size)";
+    if (id && ids.has(id)) return `Duplicate: Medicine ID ${id} is already used by ${ids.get(id)}`;
+    keys.set(key, `row ${rowNo} of this file`);
+    if (id) ids.set(id, `row ${rowNo} of this file`);
+    return null;
+  };
+};
+
+/** Returns a message when `med` already exists in the master, else null */
+const findGlobalDuplicate = async (Medicine, med, excludeId = null) => {
+  const others = { isGlobal: true, ...(excludeId && { _id: { $ne: excludeId } }) };
+
+  const medicineId = String(med.medicine_id ?? "").trim();
+  if (medicineId) {
+    const sameId = await Medicine.findOne({ ...others, medicine_id: medicineId })
+      .select("generic_name").lean();
+    if (sameId) return `Medicine ID ${medicineId} is already used by "${sameId.generic_name}"`;
+  }
+
+  const name = String(med.generic_name ?? "").trim();
+  if (!name) return null;
+  const pattern = name.split(/[\s\-_/,+()]+/).filter(Boolean).map(escapeRegex).join("[\\s\\-_/,+()]*");
+  if (!pattern) return null;
+  const sameName = await Medicine.find({
+    ...others,
+    generic_name: new RegExp(`^[\\s\\-_/,+()]*${pattern}[\\s\\-_/,+()]*$`, "i"),
+  }).select("generic_name strength packSize formulation manufacturer brand_names").lean();
+  const key = globalMedicineKey(med);
+  const dup = sameName.find((m) => globalMedicineKey(m) === key);
+  if (!dup) return null;
+  const details = [dup.strength, dup.packSize, dup.manufacturer].filter(Boolean).join(", ");
+  return `"${dup.generic_name}"${details ? ` (${details})` : ""} already exists in the master — edit it instead of adding it again`;
+};
 
 // ── GET /api/superadmin/medicines?search=&page=&limit=&sortBy=&sortOrder=
 export const getGlobalMedicines = asyncHandler(async (req, res) => {
@@ -101,6 +183,7 @@ export const createGlobalMedicine = asyncHandler(async (req, res) => {
     strength,
     pack_size,
     mrp,
+    gstPercent,
     prescription_required,
     indications_symptoms,
     benefits_summary,
@@ -132,6 +215,11 @@ export const createGlobalMedicine = asyncHandler(async (req, res) => {
   }
 
   const Medicine = getMedicineModel(connection);
+
+  const duplicate = await findGlobalDuplicate(Medicine, {
+    medicine_id, generic_name, strength, packSize: pack_size, formulation, manufacturer, brand_names,
+  });
+  if (duplicate) return res.status(409).json(new apiResponse(409, null, duplicate));
 
   const medicine = await Medicine.create({
     // Excel fields
@@ -187,6 +275,7 @@ export const createGlobalMedicine = asyncHandler(async (req, res) => {
     category: sub_category,
     company: manufacturer,
     mrp,
+    gstPercent: gstPercent === '' ? undefined : gstPercent,
     requiresPrescription: prescription_required,
     prescription_required,
 
@@ -354,6 +443,14 @@ export const bulkUploadFinalize = asyncHandler(async (req, res) => {
     // Validate & build medicines array
     const medicines = [];
     const skippedRows = [];
+    let duplicateCount = 0;
+    const findDuplicate = await createDuplicateChecker(Medicine);
+    const addMedicine = (rowNo, med) => {
+      const reason = findDuplicate(med, rowNo);
+      if (!reason) return medicines.push(med);
+      duplicateCount++;
+      skippedRows.push({ row: rowNo, reason, data: { generic_name: med.generic_name } });
+    };
 
     for (let rowIndex = 0; rowIndex < data.length; rowIndex++) {
       const row = data[rowIndex];
@@ -377,7 +474,7 @@ export const bulkUploadFinalize = asyncHandler(async (req, res) => {
         continue;
       }
 
-      medicines.push({
+      addMedicine(rowIndex + 2, {
         medicine_id: row.medicine_id?.trim(),
         generic_name: genericName,
         brand_names: row.brand_names
@@ -453,6 +550,8 @@ export const bulkUploadFinalize = asyncHandler(async (req, res) => {
         category: row.sub_category?.trim(),
         company: row.manufacturer?.trim(),
         mrp,
+        gstPercent: row.gstPercent,
+        packSize: row.pack_size,
         requiresPrescription:
           row.prescription_required?.toLowerCase() === "yes",
         prescription_required:
@@ -472,8 +571,13 @@ export const bulkUploadFinalize = asyncHandler(async (req, res) => {
             uploaded_count: 0,
             total_count: data.length,
             skipped_count: data.length,
+            duplicate_count: duplicateCount,
+            validation_skipped_count: skippedRows.length - duplicateCount,
+            skipped_details: skippedRows.slice(0, 100),
           },
-          "No valid medicines",
+          duplicateCount
+            ? `Nothing new to upload: ${duplicateCount} duplicate rows skipped`
+            : "No valid medicines",
         ),
       );
     }
@@ -517,9 +621,11 @@ export const bulkUploadFinalize = asyncHandler(async (req, res) => {
           uploaded_count: insertedCount,
           total_count: data.length,
           skipped_count: skippedRows.length,
-          skipped_details: skippedRows.slice(0, 10),
+          duplicate_count: duplicateCount,
+          validation_skipped_count: skippedRows.length - duplicateCount,
+          skipped_details: skippedRows.slice(0, 100),
         },
-        `✅ ${insertedCount}/${data.length} uploaded`,
+        `✅ ${insertedCount}/${data.length} uploaded${duplicateCount ? `, ${duplicateCount} duplicates skipped` : ""}`,
       ),
     );
   } catch (error) {
@@ -600,6 +706,14 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
     const PARSE_CHUNK_SIZE = 1000; // Parse 1000 rows at a time
     const medicines = [];
     const skippedRows = [];
+    let duplicateCount = 0;
+    const findDuplicate = await createDuplicateChecker(Medicine);
+    const addMedicine = (rowNo, med) => {
+      const reason = findDuplicate(med, rowNo);
+      if (!reason) return medicines.push(med);
+      duplicateCount++;
+      skippedRows.push({ row: rowNo, reason, data: { generic_name: med.generic_name } });
+    };
     let parsedCount = 0;
 
     for (let rowIndex = 0; rowIndex < data.length; rowIndex++) {
@@ -662,7 +776,7 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
       }
 
       // Build medicine object
-      medicines.push({
+      addMedicine(rowIndex + 2, {
         medicine_id: row.medicine_id?.trim(),
         generic_name: genericName,
         brand_names: row.brand_names
@@ -733,6 +847,8 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
         category: row.sub_category?.trim(),
         company: row.manufacturer?.trim(),
         mrp,
+        gstPercent: row.gstPercent,
+        packSize: row.pack_size,
         requiresPrescription:
           row.prescription_required?.toLowerCase() === "yes",
         prescription_required:
@@ -758,11 +874,14 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
             uploaded_count: 0,
             skipped_count: data.length,
             total_count: data.length,
-            skipped_details: skippedRows.slice(0, 10),
-            has_more_skipped: skippedRows.length > 10,
+            skipped_details: skippedRows.slice(0, 100),
+            has_more_skipped: skippedRows.length > 100,
             total_skipped: skippedRows.length,
+            duplicate_count: duplicateCount,
           },
-          "No valid medicines found in file - all rows were skipped",
+          duplicateCount
+            ? `Nothing new to upload: ${duplicateCount} duplicate rows skipped`
+            : "No valid medicines found in file - all rows were skipped",
         ),
       );
     }
@@ -845,14 +964,15 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
 
     const summary = {
       uploaded_count: insertedCount,
-      validation_skipped_count: skippedRows.length,
+      validation_skipped_count: skippedRows.length - duplicateCount,
+      duplicate_count: duplicateCount,
       duplicate_batch_summary: duplicateSkipped,
       total_count: data.length,
-      skipped_details: skippedRows.slice(0, 10),
+      skipped_details: skippedRows.slice(0, 100),
       insert_errors: insertErrors.slice(0, 10),
-      has_more_skipped: skippedRows.length > 10,
+      has_more_skipped: skippedRows.length > 100,
       has_more_errors: insertErrors.length > 10,
-      total_validation_skipped: skippedRows.length,
+      total_validation_skipped: skippedRows.length - duplicateCount,
       total_other_errors: insertErrors.length,
       processing_stats: {
         total_batches: totalBatches,
@@ -865,8 +985,8 @@ export const bulkUploadMedicines = asyncHandler(async (req, res) => {
     console.log(`✅ Upload Complete:
       ✓ Total: ${data.length}
       ✓ Inserted: ${insertedCount}
-      ✓ Validation Skipped: ${skippedRows.length}
-      ✓ Duplicate Skipped: ${duplicateSkipped.reduce((sum, b) => sum + b.skipped_due_to_duplicate, 0)}
+      ✓ Validation Skipped: ${skippedRows.length - duplicateCount}
+      ✓ Duplicate Skipped: ${duplicateSkipped.reduce((sum, b) => sum + b.skipped_due_to_duplicate, duplicateCount)}
       ✓ Other Errors: ${insertErrors.length}`);
 
     return res
@@ -917,6 +1037,26 @@ export const updateGlobalMedicine = asyncHandler(async (req, res) => {
       .json(new apiResponse(500, null, "Database connection not available"));
   }
   const Medicine = getMedicineModel(connection);
+
+  // Check only what this edit changes, so older duplicates can still be edited (price, GST…)
+  const current = await Medicine.findOne({ _id: req.params.id, isGlobal: true }).lean();
+  if (current) {
+    const next = { ...current, ...req.body };
+    const idChanged = String(next.medicine_id ?? "").trim() !== String(current.medicine_id ?? "").trim();
+    const detailsChanged =
+      squash(next.generic_name) !== squash(current.generic_name) ||
+      globalMedicineKey(next) !== globalMedicineKey(current);
+    const duplicate = (idChanged || detailsChanged) && await findGlobalDuplicate(
+      Medicine,
+      {
+        ...next,
+        medicine_id: idChanged ? next.medicine_id : "",
+        generic_name: detailsChanged ? next.generic_name : "",
+      },
+      current._id,
+    );
+    if (duplicate) return res.status(409).json(new apiResponse(409, null, duplicate));
+  }
 
   const medicine = await Medicine.findByIdAndUpdate(
     req.params.id,
@@ -996,6 +1136,7 @@ export const exportMedicinesToExcel = asyncHandler(async (req, res) => {
     company: m.company,
     packSize: m.packSize,
     mrp: m.mrp,
+    gst: m.gstPercent,
     requiresPrescription: m.requiresPrescription ? "Yes" : "No",
     medical_system: m.medical_system,
     primary_specialty: m.primary_specialty,

@@ -3,12 +3,16 @@ import mongoose from 'mongoose';
 const HoldBillItemSchema = new mongoose.Schema({
   medicineId:   { type: mongoose.Schema.Types.ObjectId, ref: 'Medicine' },
   medicineName: String,
+  batchId:      String, // the batch picked in billing (its MRP is on this line)
   batchNo:      String,
   qty:          { type: Number, default: 1 },
   mrp:          Number,
   discountPct:  { type: Number, default: 0 },
   gstPct:       { type: Number, default: 0 },
   amount:       Number,
+  hsnCode:      String,
+  exp:          String,
+  salt:         String,
 }, { _id: false });
 
 const HoldBillSchema = new mongoose.Schema({
