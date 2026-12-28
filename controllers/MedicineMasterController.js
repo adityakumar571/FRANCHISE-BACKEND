@@ -12,7 +12,13 @@ import { getMedicineModel } from "../models/tenant/franchise/Medicine.model.js";
 import xlsx from "xlsx";
 import mongoose from "mongoose";
 import { escapeRegex } from '../utils/wholesalePricing.js';
-import { norm } from "../utils/bulkUploadJobs.js";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import crypto from "crypto";
+import { once } from "events";
+import { Worker } from "worker_threads";
+import { norm, createJob, updateJob, finishJob, getJob } from "../utils/bulkUploadJobs.js";
 
 // ── Duplicate check for the global master ──
 // The same salt from another company, brand, strength or pack is a different medicine,
@@ -136,7 +142,8 @@ export const getGlobalMedicines = asyncHandler(async (req, res) => {
   }
 
   const skip = (pageNum - 1) * limitNum;
-  const sortObj = { [sortBy]: sortDir };
+  // _id breaks ties: bulk rows share one createdAt, so pages would repeat or miss rows
+  const sortObj = { [sortBy]: sortDir, _id: sortDir };
 
   const [medicines, total] = await Promise.all([
     Medicine.find(filter).sort(sortObj).skip(skip).limit(limitNum).lean(),
@@ -299,343 +306,246 @@ export const createGlobalMedicine = asyncHandler(async (req, res) => {
   );
 });
 
+// ── Chunked bulk upload ──
+// Chunks go to a temp folder. Finalize only starts a background job and answers at once:
+// Cloudflare drops any request that takes over 100 seconds (error 524).
+const UPLOAD_ROOT = path.join(os.tmpdir(), "medicine-master-uploads");
+const MAX_CHUNKS = 40; // 5MB each; the screen allows 100MB
+const uploadDir = (req) =>
+  path.join(
+    UPLOAD_ROOT,
+    crypto.createHash("sha256").update(`${req.user._id}|${req.body.uploadId || req.body.fileName}`).digest("hex"),
+  );
+const removeDir = (dir) => fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+
+/** Uploads that were never finished */
+const removeStaleUploads = async () => {
+  for (const name of await fs.promises.readdir(UPLOAD_ROOT).catch(() => [])) {
+    const dir = path.join(UPLOAD_ROOT, name);
+    const stat = await fs.promises.stat(dir).catch(() => null);
+    if (stat && Date.now() - stat.mtimeMs > 24 * 60 * 60 * 1000) await removeDir(dir);
+  }
+};
+
 // ── POST /api/superadmin/medicines/bulk-upload-chunk (Store chunk)
 export const bulkUploadChunk = asyncHandler(async (req, res) => {
   if (!req.file) {
-    return res
-      .status(400)
-      .json(new apiResponse(400, null, "Chunk file required"));
+    return res.status(400).json(new apiResponse(400, null, "Chunk file required"));
   }
-
   const { chunkIndex, totalChunks, fileName } = req.body;
-
-  if (chunkIndex === undefined || !totalChunks || !fileName) {
+  const index = Number(chunkIndex);
+  const total = Number(totalChunks);
+  if (!fileName || !Number.isInteger(index) || !Number.isInteger(total) || index < 0 || index >= total) {
     return res.status(400).json(new apiResponse(400, null, "Missing metadata"));
   }
-
-  try {
-    // Initialize session storage
-    if (!req.session?.uploadChunks) {
-      req.session.uploadChunks = {};
-    }
-    if (!req.session.uploadChunks[fileName]) {
-      req.session.uploadChunks[fileName] = {
-        chunks: {},
-        totalChunks: parseInt(totalChunks),
-      };
-    }
-
-    // Store chunk in session
-    req.session.uploadChunks[fileName].chunks[chunkIndex] = req.file.buffer;
-    const received = Object.keys(
-      req.session.uploadChunks[fileName].chunks,
-    ).length;
-
-    console.log(
-      `✅ Chunk ${parseInt(chunkIndex) + 1}/${totalChunks} (${received}/${totalChunks})`,
-    );
-
-    // Return 200 - chunk accepted
-    return res
-      .status(200)
-      .json(
-        new apiResponse(
-          200,
-          { chunkIndex, totalChunks, received },
-          "Chunk uploaded",
-        ),
-      );
-  } catch (error) {
-    console.error("❌ Chunk error:", error.message);
-    return res.status(500).json(new apiResponse(500, null, error.message));
+  if (total > MAX_CHUNKS) {
+    return res.status(413).json(new apiResponse(413, null, "File is too large"));
   }
+
+  const dir = uploadDir(req);
+  if (index === 0) {
+    await removeDir(dir);
+    await removeStaleUploads();
+  }
+  await fs.promises.mkdir(dir, { recursive: true });
+  await fs.promises.writeFile(path.join(dir, `${index}.part`), req.file.buffer);
+
+  return res.status(200).json(new apiResponse(200, { chunkIndex: index, totalChunks: total }, "Chunk uploaded"));
 });
 
-// ── POST /api/superadmin/medicines/bulk-upload-finalize (Process & insert)
-export const bulkUploadFinalize = asyncHandler(async (req, res) => {
-  const { fileName } = req.body;
+const MEDICAL_SYSTEMS = ["Allopathy", "Ayurveda", "Homeopathy", "Unani", "Siddha"];
+const REGULATORY_STATUSES = ["Approved", "Under Review", "Banned"];
+// Excel cells can be numbers or booleans, so always go through String()
+const text = (v) => (v === undefined || v === null ? undefined : String(v).trim() || undefined);
+const list = (v) => (text(v) || "").split(",").map((x) => x.trim()).filter(Boolean);
+const yes = (v) => ["yes", "true"].includes((text(v) || "").toLowerCase());
 
-  if (!fileName) {
-    return res
-      .status(400)
-      .json(new apiResponse(400, null, "fileName required"));
-  }
+/** One Excel row → medicine, or { error } when it cannot be used */
+const rowToMedicine = (row, createdBy) => {
+  const genericName = text(row.generic_name);
+  if (!genericName) return { error: "Missing generic_name" };
+  if (!text(row.mrp)) return { error: "Missing mrp" };
+  const mrp = parseFloat(row.mrp);
+  if (isNaN(mrp) || mrp <= 0) return { error: `Invalid mrp: "${row.mrp}"` };
+  const prescription = yes(row.prescription_required);
+  const brands = list(row.brand_names);
+  return {
+    med: {
+      medicine_id: text(row.medicine_id),
+      generic_name: genericName,
+      brand_names: brands,
+      manufacturer: text(row.manufacturer),
+      medical_system: MEDICAL_SYSTEMS.includes(text(row.medical_system)) ? text(row.medical_system) : "Allopathy",
+      primary_specialty: text(row.primary_specialty),
+      secondary_specialties: list(row.secondary_specialties),
+      patient_conditions: list(row.patient_conditions),
+      sub_category: text(row.sub_category),
+      indications_symptoms: text(row.indications_symptoms),
+      benefits_summary: text(row.benefits_summary),
+      common_side_effects: list(row.common_side_effects),
+      contraindications: list(row.contraindications),
+      drug_interactions: list(row.drug_interactions),
+      dosage_adult: text(row.dosage_adult),
+      dosage_pediatric: text(row.dosage_pediatric),
+      pregnancy_category: text(row.pregnancy_category),
+      storage_conditions: text(row.storage_conditions),
+      expiry_months: parseInt(row.expiry_months) || undefined,
+      vet_safe: yes(row.vet_safe),
+      keywords_synonyms: list(row.keywords_synonyms),
+      regulatory_status: REGULATORY_STATUSES.includes(text(row.regulatory_status)) ? text(row.regulatory_status) : "Approved",
+      source: text(row.source),
+      notes: text(row.notes),
+      name: genericName,
+      genericName,
+      brand: brands[0],
+      strength: text(row.strength),
+      formulation: text(row.formulation),
+      category: text(row.sub_category),
+      company: text(row.manufacturer),
+      mrp,
+      gstPercent: row.gstPercent,
+      packSize: text(row.pack_size),
+      requiresPrescription: prescription,
+      prescription_required: prescription,
+      isGlobal: true,
+      isActive: true,
+      createdBy,
+    },
+  };
+};
 
+/** Inserts one batch; returns how many were saved and why the others were not */
+const insertBatch = async (Medicine, batch) => {
+  const errors = [];
+  let saved = 0;
   try {
-    if (!req.session?.uploadChunks?.[fileName]) {
-      return res
-        .status(400)
-        .json(new apiResponse(400, null, "Upload not found"));
-    }
+    const result = await Medicine.insertMany(batch, { ordered: false, rawResult: true });
+    saved = result.insertedCount || 0;
+    (result.mongoose?.validationErrors || []).forEach((e) => errors.push(e.message));
+  } catch (e) {
+    saved = e.result?.insertedCount ?? e.insertedCount ?? 0;
+    const writeErrors = [].concat(e.writeErrors || []);
+    if (writeErrors.length) writeErrors.forEach((w) => errors.push(w.errmsg || w.err?.errmsg || e.message));
+    else errors.push(e.message);
+  }
+  return { saved, errors };
+};
 
-    const uploadData = req.session.uploadChunks[fileName];
-    const chunks = Object.keys(uploadData.chunks).sort(
-      (a, b) => parseInt(a) - parseInt(b),
-    );
+const processMasterFile = async (jobId, parts, createdBy) => {
+  const Medicine = getMedicineModel(mongoose.connection);
+  const worker = new Worker(new URL("../utils/medicineExcelWorker.js", import.meta.url), { workerData: { parts } });
+  worker.on("error", () => {}); // reported through once() below; this only avoids an uncaught error
+  try {
+    const [{ total }] = await once(worker, "message"); // rejects when the file cannot be read
+    if (!total) throw new Error("The file has no rows");
+    updateJob(jobId, { total });
 
-    if (chunks.length !== uploadData.totalChunks) {
-      return res
-        .status(400)
-        .json(
-          new apiResponse(
-            400,
-            null,
-            `Incomplete: ${chunks.length}/${uploadData.totalChunks}`,
-          ),
-        );
-    }
-
-    console.log(`📤 Assembling ${chunks.length} chunks...`);
-
-    // Assemble chunks - ensure all are Buffers
-    const buffers = chunks.map((i) => {
-      const chunk = uploadData.chunks[i];
-      // Convert to Buffer if it's not already
-      if (Buffer.isBuffer(chunk)) {
-        return chunk;
-      }
-      if (
-        typeof chunk === "object" &&
-        chunk.data &&
-        Array.isArray(chunk.data)
-      ) {
-        // If serialized, reconstruct from data array
-        return Buffer.from(chunk.data);
-      }
-      // Fallback
-      return Buffer.from(chunk);
-    });
-
-    const fullBuffer = Buffer.concat(buffers);
-
-    console.log(
-      `✅ Assembled: ${(fullBuffer.length / 1024 / 1024).toFixed(2)}MB`,
-    );
-
-    // Parse Excel
-    const workbook = xlsx.read(fullBuffer, { type: "buffer" });
-    const { toSuperadminRow } = await import("../utils/excelParser.js");
-    // ✅ Accept franchise / supplier template headers too (same Excel everywhere)
-    const data = xlsx.utils
-      .sheet_to_json(workbook.Sheets[workbook.SheetNames[0]])
-      .map(toSuperadminRow);
-
-    if (!data.length) {
-      delete req.session.uploadChunks[fileName];
-      return res.status(400).json(new apiResponse(400, null, "Empty file"));
-    }
-
-    const connection = mongoose.connection;
-    if (!connection?.readyState) {
-      return res.status(500).json(new apiResponse(500, null, "DB error"));
-    }
-
-    const Medicine = getMedicineModel(connection);
-    const MEDICAL_SYSTEM_ENUM = [
-      "Allopathy",
-      "Ayurveda",
-      "Homeopathy",
-      "Unani",
-      "Siddha",
-    ];
-    const REGULATORY_STATUS_ENUM = ["Approved", "Under Review", "Banned"];
-
-    // Validate & build medicines array
-    const medicines = [];
-    const skippedRows = [];
-    let duplicateCount = 0;
     const findDuplicate = await createDuplicateChecker(Medicine);
-    const addMedicine = (rowNo, med) => {
-      const reason = findDuplicate(med, rowNo);
-      if (!reason) return medicines.push(med);
-      duplicateCount++;
-      skippedRows.push({ row: rowNo, reason, data: { generic_name: med.generic_name } });
-    };
+    const sum = { uploaded_count: 0, duplicate_count: 0, validation_skipped_count: 0, failed_count: 0 };
+    const skipped = [];
+    const insertErrors = new Set();
+    const skip = (row, reason) => skipped.length < 100 && skipped.push({ row, reason });
+    let emptyBatches = 0;
 
-    for (let rowIndex = 0; rowIndex < data.length; rowIndex++) {
-      const row = data[rowIndex];
-      const genericName = row.generic_name?.trim();
-      const mrpRaw = row.mrp;
+    for (;;) {
+      const next = once(worker, "message");
+      worker.postMessage("next");
+      const [{ start, rows }] = await next;
+      if (!rows.length) break;
 
-      if (!genericName || !mrpRaw) {
-        skippedRows.push({
-          row: rowIndex + 2,
-          reason: !genericName ? "Missing generic_name" : "Missing mrp",
-        });
-        continue;
+      const batch = [];
+      rows.forEach((row, i) => {
+        const rowNo = start + i + 2; // row 1 is the header
+        const { med, error } = rowToMedicine(row, createdBy);
+        const duplicate = med && findDuplicate(med, rowNo);
+        if (med && !duplicate) return batch.push(med);
+        sum[duplicate ? "duplicate_count" : "validation_skipped_count"]++;
+        skip(rowNo, duplicate || error);
+      });
+
+      if (batch.length) {
+        const { saved, errors } = await insertBatch(Medicine, batch);
+        sum.uploaded_count += saved;
+        sum.failed_count += batch.length - saved;
+        errors.slice(0, 5).forEach((e) => insertErrors.size < 10 && insertErrors.add(e));
+        // e.g. database full or not reachable: stop instead of failing every batch
+        emptyBatches = saved ? 0 : emptyBatches + 1;
+        if (emptyBatches >= 3) {
+          throw new Error(`Database did not save the medicines (${sum.uploaded_count} saved before this): ${[...insertErrors].pop()}`);
+        }
       }
-
-      const mrp = parseFloat(mrpRaw);
-      if (isNaN(mrp) || mrp <= 0) {
-        skippedRows.push({
-          row: rowIndex + 2,
-          reason: `Invalid mrp: "${mrpRaw}"`,
-        });
-        continue;
-      }
-
-      addMedicine(rowIndex + 2, {
-        medicine_id: row.medicine_id?.trim(),
-        generic_name: genericName,
-        brand_names: row.brand_names
-          ? row.brand_names
-              .split(",")
-              .map((b) => b.trim())
-              .filter((b) => b)
-          : [],
-        manufacturer: row.manufacturer?.trim(),
-        medical_system: MEDICAL_SYSTEM_ENUM.includes(row.medical_system?.trim())
-          ? row.medical_system.trim()
-          : "Allopathy",
-        primary_specialty: row.primary_specialty?.trim(),
-        secondary_specialties: row.secondary_specialties
-          ? row.secondary_specialties
-              .split(",")
-              .map((s) => s.trim())
-              .filter((s) => s)
-          : [],
-        patient_conditions: row.patient_conditions
-          ? row.patient_conditions
-              .split(",")
-              .map((p) => p.trim())
-              .filter((p) => p)
-          : [],
-        sub_category: row.sub_category?.trim(),
-        indications_symptoms: row.indications_symptoms?.trim(),
-        benefits_summary: row.benefits_summary?.trim(),
-        common_side_effects: row.common_side_effects
-          ? row.common_side_effects
-              .split(",")
-              .map((s) => s.trim())
-              .filter((s) => s)
-          : [],
-        contraindications: row.contraindications
-          ? row.contraindications
-              .split(",")
-              .map((c) => c.trim())
-              .filter((c) => c)
-          : [],
-        drug_interactions: row.drug_interactions
-          ? row.drug_interactions
-              .split(",")
-              .map((d) => d.trim())
-              .filter((d) => d)
-          : [],
-        dosage_adult: row.dosage_adult?.trim(),
-        dosage_pediatric: row.dosage_pediatric?.trim(),
-        pregnancy_category: row.pregnancy_category?.trim(),
-        storage_conditions: row.storage_conditions?.trim(),
-        expiry_months: parseInt(row.expiry_months) || undefined,
-        vet_safe: row.vet_safe?.toLowerCase() === "yes",
-        keywords_synonyms: row.keywords_synonyms
-          ? row.keywords_synonyms
-              .split(",")
-              .map((k) => k.trim())
-              .filter((k) => k)
-          : [],
-        regulatory_status: REGULATORY_STATUS_ENUM.includes(
-          row.regulatory_status?.trim(),
-        )
-          ? row.regulatory_status.trim()
-          : "Approved",
-        source: row.source?.trim(),
-        notes: row.notes?.trim(),
-        name: genericName,
-        genericName,
-        brand: row.brand_names
-          ? row.brand_names.split(",")[0].trim()
-          : undefined,
-        strength: row.strength?.trim(),
-        formulation: row.formulation?.trim(),
-        category: row.sub_category?.trim(),
-        company: row.manufacturer?.trim(),
-        mrp,
-        gstPercent: row.gstPercent,
-        packSize: row.pack_size,
-        requiresPrescription:
-          row.prescription_required?.toLowerCase() === "yes",
-        prescription_required:
-          row.prescription_required?.toLowerCase() === "yes",
-        isGlobal: true,
-        isActive: true,
-        createdBy: req.user?._id,
+      updateJob(jobId, {
+        processed: start + rows.length,
+        created: sum.uploaded_count,
+        skipped: sum.duplicate_count + sum.validation_skipped_count,
+        failed: sum.failed_count,
       });
     }
 
-    if (!medicines.length) {
-      delete req.session.uploadChunks[fileName];
-      return res.status(201).json(
-        new apiResponse(
-          201,
-          {
-            uploaded_count: 0,
-            total_count: data.length,
-            skipped_count: data.length,
-            duplicate_count: duplicateCount,
-            validation_skipped_count: skippedRows.length - duplicateCount,
-            skipped_details: skippedRows.slice(0, 100),
-          },
-          duplicateCount
-            ? `Nothing new to upload: ${duplicateCount} duplicate rows skipped`
-            : "No valid medicines",
-        ),
-      );
-    }
-
-    // Batch insert
-    const BATCH_SIZE = 100;
-    let insertedCount = 0;
-    const totalBatches = Math.ceil(medicines.length / BATCH_SIZE);
-
-    console.log(`🔄 Inserting ${medicines.length} medicines...`);
-
-    for (let i = 0; i < medicines.length; i += BATCH_SIZE) {
-      const batch = medicines.slice(i, i + BATCH_SIZE);
-      const batchNum = Math.floor(i / BATCH_SIZE) + 1;
-
-      try {
-        const result = await Medicine.insertMany(batch, { ordered: false });
-        insertedCount += result.length;
-        console.log(
-          `✅ Batch ${batchNum}/${totalBatches}: ${result.length}/${batch.length}`,
-        );
-      } catch (batchError) {
-        if (batchError.code === 11000 && batchError.result?.insertedIds) {
-          insertedCount += batchError.result.insertedIds.length;
-        }
-      }
-
-      if (batchNum % 5 === 0 && batchNum < totalBatches) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    }
-
-    delete req.session.uploadChunks[fileName];
-
-    console.log(`✅ Complete: ${insertedCount} inserted`);
-
-    return res.status(201).json(
-      new apiResponse(
-        201,
-        {
-          uploaded_count: insertedCount,
-          total_count: data.length,
-          skipped_count: skippedRows.length,
-          duplicate_count: duplicateCount,
-          validation_skipped_count: skippedRows.length - duplicateCount,
-          skipped_details: skippedRows.slice(0, 100),
-        },
-        `✅ ${insertedCount}/${data.length} uploaded${duplicateCount ? `, ${duplicateCount} duplicates skipped` : ""}`,
-      ),
-    );
-  } catch (error) {
-    console.error("❌ Error:", error.message);
-    if (req.session?.uploadChunks?.[fileName]) {
-      delete req.session.uploadChunks[fileName];
-    }
-    return res.status(500).json(new apiResponse(500, null, error.message));
+    console.log(`✅ Master upload ${jobId}: ${sum.uploaded_count}/${total} saved, ${sum.failed_count} failed`);
+    finishJob(jobId, {
+      ...sum,
+      total_count: total,
+      skipped_count: sum.duplicate_count + sum.validation_skipped_count,
+      skipped_details: skipped,
+      insert_errors: [...insertErrors],
+      message: `${sum.uploaded_count}/${total} uploaded${sum.duplicate_count ? `, ${sum.duplicate_count} duplicates skipped` : ""}${sum.failed_count ? `, ${sum.failed_count} failed` : ""}`,
+    });
+  } finally {
+    await worker.terminate();
   }
+};
+
+let runningUpload = null; // one at a time: duplicates are checked in memory
+
+// ── POST /api/superadmin/medicines/bulk-upload-finalize (Start processing)
+export const bulkUploadFinalize = asyncHandler(async (req, res) => {
+  const { fileName, uploadId, totalChunks } = req.body;
+  const total = Number(totalChunks);
+  if (!fileName || !uploadId || !Number.isInteger(total) || total < 1 || total > MAX_CHUNKS) {
+    return res.status(400).json(new apiResponse(400, null, "Upload details missing. Refresh the page and try again"));
+  }
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(500).json(new apiResponse(500, null, "Database connection not available"));
+  }
+
+  const dir = uploadDir(req);
+  const parts = Array.from({ length: total }, (_, i) => path.join(dir, `${i}.part`));
+  const missing = parts.filter((p) => !fs.existsSync(p)).length;
+  if (missing) {
+    return res.status(400).json(new apiResponse(400, null, `Incomplete upload: ${missing} of ${total} parts are missing`));
+  }
+  if (runningUpload) {
+    await removeDir(dir);
+    return res.status(409).json(new apiResponse(409, null, `Another file (${runningUpload}) is still being processed. Try again when it is done`));
+  }
+
+  runningUpload = fileName;
+  const jobId = createJob(req.user._id, 0, fileName);
+  processMasterFile(jobId, parts, req.user._id)
+    .catch((error) => {
+      console.error("❌ Master upload failed:", error.message);
+      finishJob(jobId, null, error.code === "ERR_WORKER_OUT_OF_MEMORY"
+        ? "The file is too big for the server's memory. Split it into smaller files"
+        : error.message);
+    })
+    .finally(() => {
+      runningUpload = null;
+      removeDir(dir);
+    });
+
+  return res.status(202).json(new apiResponse(202, { jobId }, "Processing started"));
 });
+
+// ── GET /api/superadmin/medicines/bulk-upload-status/:jobId
+export const bulkUploadStatus = asyncHandler(async (req, res) => {
+  const job = getJob(req.params.jobId, req.user._id);
+  if (!job) {
+    return res.status(404).json(new apiResponse(404, null, "Upload not found. The server may have restarted: upload the file again, medicines already saved will be skipped"));
+  }
+  return res.status(200).json(new apiResponse(200, job, "Upload status"));
+});
+
 export const bulkUploadMedicines = asyncHandler(async (req, res) => {
   if (!req.file) {
     return res

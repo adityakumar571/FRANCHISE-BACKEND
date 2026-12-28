@@ -5,6 +5,7 @@ import {
   bulkUploadMedicines,
   bulkUploadChunk,
   bulkUploadFinalize,
+  bulkUploadStatus,
   getGlobalMedicineById,
   updateGlobalMedicine,
   deleteGlobalMedicine,
@@ -19,6 +20,12 @@ import { getMedicineModel } from "../models/tenant/franchise/Medicine.model.js";
 import mongoose from "mongoose";
 
 const router = express.Router();
+
+// The proxy in front of the API keeps responses for a while; lists and progress must be live
+router.use((req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 
 // ── PUBLIC: Get distinct categories from global medicine master ──
 router.get("/public/categories", asyncHandler(async (req, res) => {
@@ -48,8 +55,11 @@ router.post("/bulk-upload", upload.single("file"), bulkUploadMedicines);
 // ── POST bulk upload chunk (new method - chunked)
 router.post("/bulk-upload-chunk", upload.single("file"), bulkUploadChunk);
 
-// ── POST bulk upload finalize (assemble & process chunks)
+// ── POST bulk upload finalize (starts a background job, returns jobId)
 router.post("/bulk-upload-finalize", bulkUploadFinalize);
+
+// ── GET progress / result of a bulk upload
+router.get("/bulk-upload-status/:jobId", bulkUploadStatus);
 
 // ── GET single medicine
 router.get("/:id", getGlobalMedicineById);

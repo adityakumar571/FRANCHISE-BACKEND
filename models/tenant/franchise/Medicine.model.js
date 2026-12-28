@@ -206,6 +206,11 @@ const MedicineSchema = new mongoose.Schema(
 // Indexes for better performance
 MedicineSchema.index({ name: "text", genericName: "text", salt: "text" });
 MedicineSchema.index({ category: 1, isActive: 1 });
+// Global master list, newest first: without it MongoDB sorts the whole master in memory
+MedicineSchema.index(
+  { isGlobal: 1, isActive: 1, createdAt: -1, _id: -1 },
+  { partialFilterExpression: { isGlobal: true } },
+);
 MedicineSchema.index({ "batches.expiryDate": 1 }); // For expiry alerts
 // Optimization for bulk upload matching
 MedicineSchema.index({ name: 1, salt: 1, strength: 1, isActive: 1 });
