@@ -10,7 +10,7 @@ import {
   deleteGlobalMedicine,
   exportMedicinesToExcel,
 } from "../controllers/MedicineMasterController.js";
-import { verifyJWTForSuperAdmin } from "../middleware/authTypeMiddleware.js";
+import { verifyMainJWT } from "../middleware/authTypeMiddlewareMain.js";
 import upload from "../config/multerConfig.js";
 import { isSuperAdmin } from "../middleware/isSuperAdmin.middleware.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -33,7 +33,11 @@ router.get("/public/categories", asyncHandler(async (req, res) => {
 }));
 
 // ── GET all medicines with search & filters
+// Open: the supplier portal also searches this list (SupplierInventory.jsx)
 router.get("/", getGlobalMedicines);
+
+// ── Everything below needs a SuperAdmin login ──
+router.use(verifyMainJWT, isSuperAdmin);
 
 // ── POST create single medicine
 router.post("/", createGlobalMedicine);
