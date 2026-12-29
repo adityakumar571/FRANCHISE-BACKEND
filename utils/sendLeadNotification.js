@@ -44,7 +44,8 @@ export const sendLeadNotification = async ({
             hour12:   true,
         });
 
-        const adminUrl     = `https://admin.schoolcloudx.com/leads`;
+        const adminUrl = process.env.LEADS_ADMIN_URL?.trim();
+        const subdomainLabel = subdomain && subdomain !== 'pending' ? subdomain : 'Pending';
         const whatsappLink = `https://wa.me/91${(whatsappNo || mobileNo).replace(/\D/g, "")}`;
 
         const html = `
@@ -88,7 +89,7 @@ export const sendLeadNotification = async ({
 <div class="wrapper">
 
   <div class="header">
-    <div class="logo">SchoolCloudX</div>
+    <div class="logo">Doctor Adda Pharmacy</div>
     <div class="header-sub">Internal — Sales Notification</div>
   </div>
 
@@ -120,7 +121,7 @@ export const sendLeadNotification = async ({
     <div class="info-block">
       <div class="info-row">
         <span class="lbl">Subdomain</span>
-        <span class="val"><code>${subdomain}.schoolcloudx.com</code></span>
+        <span class="val"><code>${subdomainLabel}</code></span>
       </div>
       <div class="info-row">
         <span class="lbl">Source</span>
@@ -133,21 +134,20 @@ export const sendLeadNotification = async ({
     </div>
 
     <div class="actions">
-      <a href="${adminUrl}" class="btn btn-primary" target="_blank">View in Admin Panel</a>
+      ${adminUrl ? `<a href="${adminUrl}" class="btn btn-primary" target="_blank">View in Admin Panel</a>` : ''}
       <a href="${whatsappLink}" class="btn btn-secondary" target="_blank">Open WhatsApp</a>
     </div>
 
     <div class="note">
       <strong>Follow-up:</strong> Reach out within 30 minutes for best results.
-      Introduce the platform and offer assistance with school setup.
+      Introduce the platform and offer assistance with franchise setup.
     </div>
   </div>
 
   <div class="footer">
     <p>
-      Automated alert from SchoolCloudX. Manage leads at
-      <a href="${adminUrl}">Admin Panel</a>.<br/>
-      &copy; 2026 SchoolCloudX. All rights reserved.
+      Automated alert from Doctor Adda Pharmacy. ${adminUrl ? `Manage leads at <a href="${adminUrl}">Admin Panel</a>.` : 'Manage leads in your franchise admin panel.'}<br/>
+      &copy; 2026 Doctor Adda Pharmacy. All rights reserved.
     </p>
   </div>
 
@@ -155,13 +155,10 @@ export const sendLeadNotification = async ({
 </body>
 </html>`;
 
-        const CC_EMAIL = process.env.LEAD_CC_EMAIL || "alinabeelauctech@gmail.com";
-
         await transporter.sendMail({
-            from:    `"SchoolCloudX" <${process.env.EMAIL_USER}>`,
+            from:    `"Doctor Adda Pharmacy" <${process.env.EMAIL_USER}>`,
             to:      MARKETING_EMAIL,
-            cc:      CC_EMAIL,
-            subject: `New Lead: ${contactName} — ${subdomain}.schoolcloudx.com`,
+            subject: `New Lead: ${contactName} — ${subdomainLabel}`,
             html,
         });
 

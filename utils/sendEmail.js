@@ -44,7 +44,7 @@ export const sendEmail = async (to, subject, otp) => {
 <div class="wrapper">
 
   <div class="header">
-    <div class="logo">SchoolCloudX</div>
+    <div class="logo">Doctor Adda Pharmacy</div>
   </div>
 
   <div class="content">
@@ -67,8 +67,8 @@ export const sendEmail = async (to, subject, otp) => {
   </div>
 
   <div class="footer">
-    <p>This is an automated message from SchoolCloudX. Please do not reply to this email.<br/>
-    &copy; 2026 SchoolCloudX. All rights reserved.</p>
+    <p>This is an automated message from Doctor Adda Pharmacy. Please do not reply to this email.<br/>
+    &copy; 2026 Doctor Adda Pharmacy. All rights reserved.</p>
   </div>
 
 </div>
@@ -76,7 +76,7 @@ export const sendEmail = async (to, subject, otp) => {
 </html>`;
 
     await transporter.sendMail({
-      from: `"SchoolCloudX" <${process.env.EMAIL_USER}>`,
+      from: `"Doctor Adda Pharmacy" <${process.env.EMAIL_USER}>`,
       to,
       subject,
       html: htmlTemplate,

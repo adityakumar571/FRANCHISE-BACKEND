@@ -5,7 +5,7 @@ Write-Host "`n====== RENDER DEPLOYMENT DEBUG ======`n" -ForegroundColor Cyan
 $baseUrls = @(
     "https://saas-backend-f40t.onrender.com",
     "https://franchise-backend-v915.onrender.com",
-    "https://api.schoolcloudx.com"
+    "https://api.doctoradda.com"
 )
 
 $endpoints = @("/", "/api", "/api/health", "/api/mainUser/login")
