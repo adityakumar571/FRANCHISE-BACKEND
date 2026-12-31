@@ -16,7 +16,7 @@ const transporter = nodemailer.createTransport({
  */
 export const sendMail = async ({ to, subject, html }) => {
     return transporter.sendMail({
-        from: `"School CloudX" <${process.env.EMAIL_USER}>`,
+        from: `"Doctor Adda Pharmacy" <${process.env.EMAIL_USER}>`,
         to,
         subject,
         html,
@@ -38,7 +38,7 @@ export const sendBulkMail = async (recipients, subject, html) => {
     for (const to of recipients) {
         try {
             await transporter.sendMail({
-                from: `"School CloudX" <${process.env.EMAIL_USER}>`,
+                from: `"Doctor Adda Pharmacy" <${process.env.EMAIL_USER}>`,
                 to,
                 subject,
                 html,

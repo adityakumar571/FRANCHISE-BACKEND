@@ -48,14 +48,14 @@ export const sendOtpEmail = async ({ to, schoolName, otp }) => {
 <div class="wrapper">
 
   <div class="header">
-    <div class="logo">SchoolCloudX</div>
+    <div class="logo">Doctor Adda Pharmacy</div>
   </div>
 
   <div class="content">
     <div class="title">Verify Your Email Address</div>
     <div class="desc">
       Hello <span class="hl">${schoolName}</span>,<br/><br/>
-      Thank you for registering with SchoolCloudX. Please use the verification
+      Thank you for registering with Doctor Adda Pharmacy. Please use the verification
       code below to complete your registration.
     </div>
 
@@ -72,8 +72,8 @@ export const sendOtpEmail = async ({ to, schoolName, otp }) => {
   </div>
 
   <div class="footer">
-    <p>This is an automated message from SchoolCloudX. Please do not reply to this email.<br/>
-    &copy; 2026 SchoolCloudX. All rights reserved.</p>
+    <p>This is an automated message from Doctor Adda Pharmacy. Please do not reply to this email.<br/>
+    &copy; 2026 Doctor Adda Pharmacy. All rights reserved.</p>
   </div>
 
 </div>
@@ -81,9 +81,9 @@ export const sendOtpEmail = async ({ to, schoolName, otp }) => {
 </html>`;
 
         await transporter.sendMail({
-            from:    `"SchoolCloudX" <${process.env.EMAIL_USER}>`,
+            from:    `"Doctor Adda Pharmacy" <${process.env.EMAIL_USER}>`,
             to,
-            subject: `${otp} is your SchoolCloudX verification code`,
+            subject: `${otp} is your Doctor Adda Pharmacy verification code`,
             html:    htmlTemplate,
         });
 

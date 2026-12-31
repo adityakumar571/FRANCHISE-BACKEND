@@ -1,4 +1,6 @@
 /* eslint-disable */
+import { randomBytes } from 'node:crypto';
+import { buildFranchisePortalUrl } from '../utils/franchisePortalUrl.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { apiResponse }  from '../utils/apiResponse.js';
 import Registration     from '../models/Registration.model.js';
@@ -15,6 +17,8 @@ import { sendLeadNotification }  from '../utils/sendLeadNotification.js';
 // Creates tenant + users + sends credentials email — no auth needed
 // ─────────────────────────────────────────────────────────────
 export const registerFranchise = asyncHandler(async (req, res) => {
+  // The new account's generated password is returned once; never cache it.
+  res.set('Cache-Control', 'no-store');
   const {
     schoolName, subdomain, schoolEmail, schoolContact,
     franchiseAdminName, franchiseAdminEmail, franchiseAdminPhone,
@@ -25,7 +29,7 @@ export const registerFranchise = asyncHandler(async (req, res) => {
   if (!schoolName?.trim()) {
     return res.status(400).json(new apiResponse(400, null, 'Franchise name is required'));
   }
-  if (!subdomain?.trim() || !/^[a-z0-9-]{3,30}$/.test(subdomain.trim())) {
+  if (!subdomain?.trim() || !/^[a-z0-9](?:[a-z0-9-]{1,28})[a-z0-9]$/.test(subdomain.trim())) {
     return res.status(400).json(new apiResponse(400, null, 'Invalid subdomain'));
   }
   if (!schoolContact?.trim() || !/^\d{10}$/.test(schoolContact.trim())) {
@@ -33,6 +37,9 @@ export const registerFranchise = asyncHandler(async (req, res) => {
   }
 
   const cleanSubdomain = subdomain.toLowerCase().trim();
+  if (['api', 'www', 'pharmacy', 'franchise', 'app', 'admin', 'portal', 'dashboard', 'mail'].includes(cleanSubdomain)) {
+    return res.status(400).json(new apiResponse(400, null, 'This subdomain is reserved. Please choose a different one.'));
+  }
 
   // ── Check duplicate subdomain ──
   const exists = await Tenant.findOne({ subdomain: cleanSubdomain });
@@ -68,8 +75,8 @@ export const registerFranchise = asyncHandler(async (req, res) => {
   const User              = getUserModel(tenantDB);
   const superAdminUserId  = `superadmin_${cleanSubdomain}`;
   const adminUserId       = `admin_${cleanSubdomain}`;
-  const superAdminPassword = Math.random().toString(36).slice(-8) + Math.random().toString(36).slice(-2).toUpperCase();
-  const adminPassword      = Math.random().toString(36).slice(-8) + Math.random().toString(36).slice(-2).toUpperCase();
+  const superAdminPassword = `Rx!${randomBytes(12).toString('base64url')}7`;
+  const adminPassword      = `Rx!${randomBytes(12).toString('base64url')}7`;
 
   await Promise.all([
     User.create({ userId: superAdminUserId, password: superAdminPassword, role: 'SuperAdmin', name: franchiseAdminName || 'Super Admin', isActive: true }),
@@ -96,9 +103,12 @@ export const registerFranchise = asyncHandler(async (req, res) => {
   } catch (_) { /* trial assign optional */ }
 
   // ── Build portal URL ──
-  const franchisePortalUrl = process.env.FRANCHISE_PORTAL_BASE_URL
-    ? process.env.FRANCHISE_PORTAL_BASE_URL.replace('{subdomain}', cleanSubdomain)
-    : `http://${cleanSubdomain}.localhost:5173`;
+  const franchisePortalUrl = buildFranchisePortalUrl(cleanSubdomain, {
+    template: process.env.FRANCHISE_PORTAL_BASE_URL,
+    nodeEnv: process.env.NODE_ENV,
+    hostname: req.hostname,
+    origin: req.get('origin'),
+  });
 
   // ── Send credentials email ──
   const emailTo = franchiseAdminEmail || schoolEmail;
@@ -203,6 +213,7 @@ body{background:#f5f5f5;font-family:Arial,sans-serif;color:#1a1a1a;padding:40px 
     franchiseName:   schoolName.trim(),
     portalUrl:       franchisePortalUrl,
     superAdminId:    superAdminUserId,
+    superAdminPassword, // One-time credentials for the newly registered tenant only
     adminId:         adminUserId,
   }, 'Franchise registered successfully! Credentials sent to your email.'));
 });
