@@ -696,6 +696,19 @@ export const getSaleInvoice = asyncHandler(async (req, res) => {
   
   // Populate batch details for each item
   if (invoice.items && invoice.items.length > 0) {
+    // bills do not store the pack size, so read it from the medicine (works for old bills too)
+    const meds = await getMedicineModel(req.db)
+      .find({ _id: { $in: invoice.items.map((i) => i.medicineId).filter(Boolean) } })
+      .select('packSize linkedGlobalMedicineId').lean();
+    // medicines imported from the global master earlier did not copy the pack size
+    const globalIds = meds.filter((m) => !m.packSize && m.linkedGlobalMedicineId).map((m) => m.linkedGlobalMedicineId);
+    const globals = globalIds.length
+      ? await getMedicineModel(mongoose.connection).find({ _id: { $in: globalIds } }).select('packSize').lean().catch(() => [])
+      : [];
+    const globalPack = new Map(globals.map((g) => [String(g._id), g.packSize]));
+    const packOf = new Map(meds.map((m) => [String(m._id), m.packSize || globalPack.get(String(m.linkedGlobalMedicineId)) || '']));
+    invoice.items = invoice.items.map((i) => ({ ...i, pack: packOf.get(String(i.medicineId)) || '' }));
+
     const populatedItems = await Promise.all(
       invoice.items.map(async (item) => {
         let batchData = null;
@@ -728,8 +741,9 @@ export const getSaleInvoice = asyncHandler(async (req, res) => {
           return {
             ...item,
             batchId: batchData._id,
-            batchNo: batchData.batchNo || item.batchNo || 'MANUAL',
-            expiryDate: batchData.expiry || item.expiryDate,
+            // a line sold from two batches keeps both numbers ("A+B")
+            batchNo: (item.batchParts?.length > 1 && item.batchNo) || batchData.batchNo || item.batchNo || 'MANUAL',
+            expiryDate: batchData.expiryDate || item.expiryDate,
             ptr: batchData.ptr || item.ptr,
           };
         }

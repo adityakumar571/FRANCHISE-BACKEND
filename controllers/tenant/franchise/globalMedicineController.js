@@ -163,6 +163,7 @@ export const importGlobalMedicine = asyncHandler(async (req, res) => {
       sub_category: globalMed.sub_category,
       formulation: globalMed.formulation,
       strength: globalMed.strength,
+      packSize: globalMed.packSize,
 
       // Basic fields (from global)
       name: globalMed.generic_name || globalMed.name,
@@ -311,6 +312,9 @@ export const bulkImportGlobalMedicines = asyncHandler(async (req, res) => {
           brand_names: globalMed.brand_names || [],
           manufacturer: globalMed.manufacturer,
           medical_system: globalMed.medical_system,
+          formulation: globalMed.formulation,
+          strength: globalMed.strength,
+          packSize: globalMed.packSize,
           name: globalMed.generic_name || globalMed.name,
           genericName: globalMed.generic_name,
           brand: globalMed.brand_names?.[0],
@@ -625,7 +629,7 @@ export const bulkImportAllGlobalMedicines = asyncHandler(async (req, res) => {
       isActive: true,
     })
       .select(
-        "_id medicine_id name generic_name brand_names manufacturer medical_system mrp gstPercent sub_category category strength formulation"
+        "_id medicine_id name generic_name brand_names manufacturer medical_system mrp gstPercent sub_category category strength formulation packSize"
       )
       .lean();
 
@@ -676,6 +680,7 @@ export const bulkImportAllGlobalMedicines = asyncHandler(async (req, res) => {
       sub_category: globalMed.sub_category,
       formulation: globalMed.formulation,
       strength: globalMed.strength,
+      packSize: globalMed.packSize,
       name: globalMed.generic_name || globalMed.name,
       genericName: globalMed.generic_name,
       brand: globalMed.brand_names?.[0],
